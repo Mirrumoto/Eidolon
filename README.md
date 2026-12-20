@@ -1,6 +1,6 @@
 # Eidolon
 
-Installer and desktop app for Eidolon, a text-to-3D character pipeline that runs entirely on your own computer. Describe a character, get a three-view character sheet and a 3D model.
+A Desktop app for Eidolon, a text-to-3D character pipeline that runs entirely on your own computer. Describe a character, get a three-view character sheet and a 3D model.
 
 ## Requirements
 
