@@ -1,0 +1,145 @@
+{
+  "schema": 1,
+  "app": {"name": "Eidolon", "version": "1.0.0"},
+  "requirements": {
+    "min_total_vram_gb": 12,
+    "warn_free_vram_gb": 10,
+    "recommended_vram_gb": 16,
+    "disk_margin_gb": 6,
+    "min_ram_gb": 16
+  },
+  "comfyui": {
+    "version": "0.49.0",
+    "commit": "a9d0f809a72b3987c2eb14592d2d8911493578fa"
+  },
+  "python": "3.12",
+  "update_url": "",
+  "vram_model": {"runtime_overhead_gb": 0.7, "decode_3d_gb": 4.0, "vae_gb": 0.3, "assumed_other_use_gb": 1.0},
+  "uv": {"repo": "astral-sh/uv", "tag": "0.13.10", "asset": "uv-x86_64-pc-windows-msvc.zip"},
+  "llama_cpp": {"repo": "ggml-org/llama.cpp", "tag": "b13556", "asset": "llama-b13556-bin-win-vulkan-x64.zip"},
+  "torch": {
+    "amd": {
+      "index": "https://stable.repo.amd.com/rocm/whl-next/",
+      "extra_template": "torch[device-{gfx}]==2.15.0+rocm10.2.0",
+      "packages": ["torchvision[device-{gfx}]==0.29.2+rocm10.2.0", "torchaudio==2.11.1+rocm10.2.0"]
+    },
+    "nvidia": {
+      "index": "https://download.pytorch.org/whl/cu132",
+      "packages": ["torch==2.15.0+cu132", "torchvision==0.29.2+cu132", "torchaudio==2.11.1+cu132"]
+    }
+  },
+  "amd_supported_gfx": ["gfx1100", "gfx1101", "gfx1102", "gfx1103"],
+  "amd_name_to_gfx": [
+    {"match": "RX 7900", "gfx": "gfx1100"},
+    {"match": "RX 7800", "gfx": "gfx1101"},
+    {"match": "RX 7700", "gfx": "gfx1101"},
+    {"match": "RX 7600", "gfx": "gfx1102"},
+    {"match": "RX 7500", "gfx": "gfx1102"},
+    {"match": "PRO W7900", "gfx": "gfx1100"},
+    {"match": "PRO W7800", "gfx": "gfx1100"},
+    {"match": "PRO W7700", "gfx": "gfx1101"},
+    {"match": "PRO W7600", "gfx": "gfx1102"},
+    {"match": "PRO W7500", "gfx": "gfx1102"}
+  ],
+  "files": {
+    "uncanny": {"repo": "dawncreates/UnCanny-Photorealism-Chroma-GGUF", "path": "UnCanny_v1.3_float8_e4m3fn_scaled_learned_svd.safetensors", "dest": "ComfyUI/models/diffusion_models", "license": "apache-2.0"},
+    "chroma_base": {"repo": "silveroxides/Chroma1-HD-fp8-scaled", "path": "Chroma1-HD-fp8mixed.safetensors", "dest": "ComfyUI/models/diffusion_models", "license": "apache-2.0"},
+    "t5xxl": {"repo": "comfyanonymous/flux_text_encoders", "path": "t5xxl_fp8_e4m3fn_scaled.safetensors", "dest": "ComfyUI/models/text_encoders", "license": "apache-2.0"},
+    "ae": {"repo": "Comfy-Org/z_image_turbo", "path": "split_files/vae/ae.safetensors", "dest": "ComfyUI/models/vae", "dest_name": "ae.safetensors", "license": "apache-2.0"},
+    "chroma_controlnet": {"repo": "ABDALLALSWAITI/FLUX.1-dev-ControlNet-Union-Pro-2.0-fp8", "path": "diffusion_pytorch_model.safetensors", "dest": "ComfyUI/models/controlnet", "dest_name": "diffusion_pytorch_model_fp8.safetensors", "license": "flux-1-dev-non-commercial"},
+    "zimage_standard": {"repo": "Comfy-Org/z_image_turbo", "path": "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "dest": "ComfyUI/models/diffusion_models", "license": "apache-2.0"},
+    "zimage_uncensored": {"repo": "tewea/z_image_turbo_bf16_nsfw", "path": "z_image_turbo_bf16_nsfw_v2.safetensors", "dest": "ComfyUI/models/diffusion_models", "license": "apache-2.0"},
+    "qwen3_4b_te": {"repo": "Comfy-Org/z_image_turbo", "path": "split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors", "dest": "ComfyUI/models/text_encoders", "license": "apache-2.0"},
+    "zimage_controlnet": {"repo": "alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union", "path": "Z-Image-Turbo-Fun-Controlnet-Union.safetensors", "dest": "ComfyUI/models/model_patches", "license": "apache-2.0"},
+    "sdxl_standard": {"repo": "stabilityai/stable-diffusion-xl-base-1.0", "path": "sd_xl_base_1.0.safetensors", "dest": "ComfyUI/models/checkpoints", "license": "openrail++"},
+    "sdxl_uncensored": {"repo": "xxxpo13/LUSTIFY_SDXL", "path": "lustifySDXLNSFW_endgame.safetensors", "dest": "ComfyUI/models/checkpoints", "license": "openrail"},
+    "sdxl_controlnet": {"repo": "xinsir/controlnet-openpose-sdxl-1.0", "path": "diffusion_pytorch_model.safetensors", "dest": "ComfyUI/models/controlnet", "dest_name": "controlnet-openpose-sdxl-1.0.safetensors", "license": "apache-2.0"},
+    "hunyuan3d": {"repo": "tencent/Hunyuan3D-2mv", "path": "hunyuan3d-dit-v2-mv/model.fp16.safetensors", "dest": "ComfyUI/models/checkpoints", "dest_name": "hunyuan3d-dit-v2-mv_fp16.safetensors", "license": "tencent-hunyuan-community"},
+    "birefnet": {"repo": "Comfy-Org/BiRefNet-v2", "path": "background_removal/birefnet_v2_dis5k_bf16.safetensors", "dest": "ComfyUI/models/background_removal", "license": "other"},
+    "llm_small_standard": {"repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF", "path": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "dest": "llm/models", "license": "apache-2.0"},
+    "llm_small_uncensored": {"repo": "mradermacher/Huihui-Qwen3-4B-Instruct-2507-abliterated-GGUF", "match": "Q4_K_M", "dest": "llm/models", "license": "apache-2.0"},
+    "llm_medium_standard": {"repo": "unsloth/Qwen3-8B-GGUF", "path": "Qwen3-8B-Q4_K_M.gguf", "dest": "llm/models", "license": "apache-2.0"},
+    "llm_medium_uncensored": {"repo": "bartowski/mlabonne_Qwen3-8B-abliterated-GGUF", "path": "mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf", "dest": "llm/models", "license": "apache-2.0"}
+  },
+  "common_files": ["hunyuan3d", "birefnet"],
+  "image_models": {
+    "chroma": {
+      "title": "Chroma (UnCanny / Chroma1-HD)",
+      "tagline": "Best realism and the most faithful pose lock. Slowest and heaviest.",
+      "strengths": ["Most realistic skin, fabric and anatomy", "Follows long, detailed descriptions closely", "Best fit for the 3-view turnaround sheet"],
+      "weaknesses": ["Needs the most VRAM (16 GB recommended)", "Slowest option, roughly a minute or more per sheet", "Largest download"],
+      "min_total_vram_gb": 12,
+      "recommended_vram_gb": 16,
+      "activation_gb": 3.0,
+      "workflow": "chroma.json",
+      "prompt_style": "t5",
+      "shared_files": ["t5xxl", "ae", "chroma_controlnet"],
+      "variant_by": "choice",
+      "default_variant": "uncanny",
+      "variants": {
+        "uncanny": {"label": "UnCanny v1.3 (photographic look)", "files": ["uncanny"], "overrides": [{"node": "21", "input": "unet_name", "value": "UnCanny_v1.3_float8_e4m3fn_scaled_learned_svd.safetensors"}]},
+        "base": {"label": "Chroma1-HD (unmodified base model)", "files": ["chroma_base"], "overrides": [{"node": "21", "input": "unet_name", "value": "Chroma1-HD-fp8mixed.safetensors"}]}
+      },
+      "content_note": "Chroma has no safety filter in either version, so the Standard / Uncensored switch does not change it."
+    },
+    "zimage": {
+      "title": "Z-Image-Turbo",
+      "tagline": "Fast, sharp and lighter than Chroma. A good all-round choice.",
+      "strengths": ["Very fast (about 8 steps)", "Good detail and lighting", "Moderate VRAM use"],
+      "weaknesses": ["Ignores the negative prompt, so unwanted items cannot be excluded", "Pose lock is a little looser than Chroma", "Less photographic than UnCanny"],
+      "min_total_vram_gb": 12,
+      "recommended_vram_gb": 12,
+      "activation_gb": 2.5,
+      "workflow": "zimage.json",
+      "prompt_style": "qwen",
+      "shared_files": ["qwen3_4b_te", "ae", "zimage_controlnet"],
+      "variant_by": "content",
+      "variants": {
+        "standard": {"label": "Z-Image-Turbo (unmodified)", "files": ["zimage_standard"], "overrides": [{"node": "21", "input": "unet_name", "value": "z_image_turbo_bf16.safetensors"}]},
+        "uncensored": {"label": "Z-Image-Turbo NSFW v2 (uncensored fine-tune)", "files": ["zimage_uncensored"], "overrides": [{"node": "21", "input": "unet_name", "value": "z_image_turbo_bf16_nsfw_v2.safetensors"}]}
+      },
+      "low_vram_overrides": [{"node": "21", "input": "weight_dtype", "value": "fp8_e4m3fn"}]
+    },
+    "sdxl": {
+      "title": "SDXL",
+      "tagline": "The lightest and most compatible option. Lowest anatomical precision.",
+      "strengths": ["Runs comfortably on 12 GB", "Fast", "Smallest downloads"],
+      "weaknesses": ["Weaker hands, feet and proportions", "Needs shorter, tag-style prompts", "Pose lock and view consistency are the least reliable"],
+      "min_total_vram_gb": 12,
+      "recommended_vram_gb": 12,
+      "activation_gb": 2.0,
+      "large_supported": false,
+      "large_note": "SDXL is trained for roughly 1 megapixel, so the large size tends to repeat or distort the figures.",
+      "workflow": "sdxl.json",
+      "prompt_style": "sdxl",
+      "shared_files": ["sdxl_controlnet"],
+      "variant_by": "content",
+      "variants": {
+        "standard": {"label": "Stable Diffusion XL 1.0 base (unmodified)", "files": ["sdxl_standard"], "overrides": [{"node": "21", "input": "ckpt_name", "value": "sd_xl_base_1.0.safetensors"}]},
+        "uncensored": {"label": "Lustify SDXL (uncensored photographic fine-tune)", "files": ["sdxl_uncensored"], "overrides": [{"node": "21", "input": "ckpt_name", "value": "lustifySDXLNSFW_endgame.safetensors"}]}
+      }
+    }
+  },
+  "llms": {
+    "small": {
+      "title": "Small (about 4B)",
+      "tagline": "Fast and light. Good for turning a description into a prompt.",
+      "vram_gb": 3.5,
+      "kv_gb": 0.6,
+      "variants": {"standard": {"label": "Qwen3 4B Instruct", "file": "llm_small_standard"}, "uncensored": {"label": "Qwen3 4B Instruct (abliterated)", "file": "llm_small_uncensored"}}
+    },
+    "medium": {
+      "title": "Medium (about 8B)",
+      "tagline": "Follows instructions better. Needs a little more room.",
+      "vram_gb": 6.0,
+      "kv_gb": 0.9,
+      "variants": {"standard": {"label": "Qwen3 8B", "file": "llm_medium_standard"}, "uncensored": {"label": "Qwen3 8B (abliterated)", "file": "llm_medium_uncensored"}}
+    }
+  },
+  "licenses": [
+    {"id": "hunyuan", "title": "Tencent Hunyuan3D-2mv Community License", "url": "https://huggingface.co/tencent/Hunyuan3D-2mv/blob/main/LICENSE", "summary": "Used to build the 3D model. The license excludes use in the European Union, United Kingdom and South Korea, and has limits for very large services. Required.", "required": true},
+    {"id": "flux", "title": "FLUX.1 [dev] Non-Commercial License (Chroma ControlNet)", "url": "https://huggingface.co/black-forest-labs/FLUX.1-dev/blob/main/LICENSE.md", "summary": "The Chroma pose ControlNet is derived from FLUX.1 dev. Output use is non-commercial unless you hold a separate license.", "required": false, "applies_to": ["chroma"]},
+    {"id": "openrail", "title": "CreativeML OpenRAIL / OpenRAIL++ (SDXL models)", "url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md", "summary": "Allows broad use but forbids specific harmful uses, including generating content that exploits or harms others.", "required": false, "applies_to": ["sdxl"]},
+    {"id": "models", "title": "Other model licenses (Apache-2.0 and similar)", "url": "https://huggingface.co", "summary": "Chroma, UnCanny, Z-Image-Turbo, Qwen3, BiRefNet and the ControlNets are published under permissive licenses. Each download page lists its exact terms. You are responsible for how you use generated content.", "required": true}
+  ]
+}

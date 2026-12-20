@@ -1,0 +1,14 @@
+[project]
+name = "pipeline-installer"
+version = "1.0.0"
+description = "Installer and desktop app for Eidolon, the text-to-3D character pipeline"
+requires-python = ">=3.12"
+dependencies = ["PySide6-Essentials>=6.7"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyinstaller>=6", "pillow"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "--basetemp=.pytest_tmp"

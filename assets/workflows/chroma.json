@@ -1,0 +1,503 @@
+{
+  "10": {
+    "inputs": {
+      "filename_prefix": "3d/ComfyUI",
+      "image": "",
+      "mesh": [
+        "19_9",
+        0
+      ]
+    },
+    "class_type": "SaveGLB",
+    "_meta": {
+      "title": "Save 3D Model"
+    }
+  },
+  "21": {
+    "inputs": {
+      "unet_name": "UnCanny_v1.3_float8_e4m3fn_scaled_learned_svd.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load Diffusion Model (UnCanny v1.3 Chroma)"
+    }
+  },
+  "34": {
+    "inputs": {
+      "clip_name": "t5xxl_fp8_e4m3fn_scaled.safetensors",
+      "type": "chroma"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load CLIP (T5-XXL Chroma)"
+    }
+  },
+  "35": {
+    "inputs": {
+      "vae_name": "ae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE (Flux ae)"
+    }
+  },
+  "36": {
+    "inputs": {
+      "shift": 1.73,
+      "sampling": "flow",
+      "model": [
+        "21",
+        0
+      ]
+    },
+    "class_type": "ModelSamplingAuraFlow",
+    "_meta": {
+      "title": "ModelSamplingAuraFlow (Chroma)"
+    }
+  },
+  "22": {
+    "inputs": {
+      "text": "",
+      "clip": [
+        "34",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Prompt)"
+    }
+  },
+  "23": {
+    "inputs": {
+      "text": "",
+      "clip": [
+        "34",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Negative)"
+    }
+  },
+  "40": {
+    "inputs": {
+      "control_net_name": "diffusion_pytorch_model_fp8.safetensors"
+    },
+    "class_type": "ControlNetLoader",
+    "_meta": {
+      "title": "Load ControlNet (FP8)"
+    }
+  },
+  "43": {
+    "inputs": {
+      "control_net": [
+        "40",
+        0
+      ],
+      "type": "openpose"
+    },
+    "class_type": "SetUnionControlNetType",
+    "_meta": {
+      "title": "Set Union ControlNet Type (OpenPose)"
+    }
+  },
+  "41": {
+    "inputs": {
+      "image": "3view_wireframe_1536x1024.png",
+      "upload": "image"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load 3-View Wireframe/OpenPose Strip"
+    }
+  },
+  "42": {
+    "inputs": {
+      "strength": 0.65,
+      "start_percent": 0.0,
+      "end_percent": 0.65,
+      "positive": [
+        "22",
+        0
+      ],
+      "negative": [
+        "23",
+        0
+      ],
+      "control_net": [
+        "43",
+        0
+      ],
+      "image": [
+        "41",
+        0
+      ],
+      "vae": [
+        "35",
+        0
+      ]
+    },
+    "class_type": "ControlNetApplyAdvanced",
+    "_meta": {
+      "title": "Apply ControlNet (3-View Lock)"
+    }
+  },
+  "24": {
+    "inputs": {
+      "width": 1536,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "Empty Latent Image (3:2 3-View Sheet)"
+    }
+  },
+  "25": {
+    "inputs": {
+      "seed": 0,
+      "steps": 35,
+      "cfg": 3.5,
+      "sampler_name": "euler",
+      "scheduler": "beta",
+      "denoise": 1,
+      "model": [
+        "36",
+        0
+      ],
+      "positive": [
+        "42",
+        0
+      ],
+      "negative": [
+        "42",
+        1
+      ],
+      "latent_image": [
+        "24",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler (2D HQ)"
+    }
+  },
+  "26": {
+    "inputs": {
+      "samples": [
+        "25",
+        0
+      ],
+      "vae": [
+        "35",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "28": {
+    "inputs": {
+      "filename_prefix": "ComfyUI",
+      "images": [
+        "27:18",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Image"
+    }
+  },
+  "29": {
+    "inputs": {
+      "filename_prefix": "ComfyUI_front",
+      "images": [
+        "27:19",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Front View (768x768)"
+    }
+  },
+  "30": {
+    "inputs": {
+      "filename_prefix": "ComfyUI_left",
+      "images": [
+        "27:19",
+        1
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Left View (768x768)"
+    }
+  },
+  "31": {
+    "inputs": {
+      "filename_prefix": "ComfyUI_back",
+      "images": [
+        "27:19",
+        2
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Back View (768x768)"
+    }
+  },
+  "19_1": {
+    "inputs": {
+      "ckpt_name": "hunyuan3d-dit-v2-mv_fp16.safetensors"
+    },
+    "class_type": "ImageOnlyCheckpointLoader",
+    "_meta": {
+      "title": "Load Checkpoint Image Only (Hunyuan3D-2mv)"
+    }
+  },
+  "19_4": {
+    "inputs": {
+      "resolution": 4096,
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentHunyuan3Dv2",
+    "_meta": {
+      "title": "Empty Hunyuan 3D v2 Latent"
+    }
+  },
+  "19_3": {
+    "inputs": {
+      "shift": 1,
+      "sampling": "flow",
+      "model": [
+        "19_1",
+        0
+      ]
+    },
+    "class_type": "ModelSamplingAuraFlow",
+    "_meta": {
+      "title": "ModelSamplingAuraFlow"
+    }
+  },
+  "27:13": {
+    "inputs": {
+      "resolution": 1536,
+      "bg_removal_model": [
+        "27:14",
+        0
+      ],
+      "image": [
+        "26",
+        0
+      ]
+    },
+    "class_type": "RemoveBackground",
+    "_meta": {
+      "title": "Remove Background"
+    }
+  },
+  "27:14": {
+    "inputs": {
+      "bg_removal_name": "birefnet_v2_dis5k_bf16.safetensors"
+    },
+    "class_type": "LoadBackgroundRemovalModel",
+    "_meta": {
+      "title": "Load Background Removal Model"
+    }
+  },
+  "27:17": {
+    "inputs": {
+      "width": 1536,
+      "height": 1024,
+      "batch_size": 1,
+      "color": 16777215
+    },
+    "class_type": "EmptyImage",
+    "_meta": {
+      "title": "Empty Image (Pure White 3:2 3-View)"
+    }
+  },
+  "27:18": {
+    "inputs": {
+      "x": 0,
+      "y": 0,
+      "resize_source": false,
+      "destination": [
+        "27:17",
+        0
+      ],
+      "source": [
+        "26",
+        0
+      ],
+      "mask": [
+        "27:13",
+        0
+      ]
+    },
+    "class_type": "ImageCompositeMasked",
+    "_meta": {
+      "title": "Image Composite Masked (White BG)"
+    }
+  },
+  "27:19": {
+    "inputs": {
+      "image": [
+        "27:18",
+        0
+      ],
+      "mask": [
+        "27:13",
+        0
+      ],
+      "output_size": 768,
+      "padding": 24,
+      "threshold": 0.15
+    },
+    "class_type": "AutoSplitThreeViewsByMask",
+    "_meta": {
+      "title": "Auto Split 3 Views (Mask -> 768x768)"
+    }
+  },
+  "19_13": {
+    "inputs": {
+      "crop": "none",
+      "clip_vision": [
+        "19_1",
+        1
+      ],
+      "image": [
+        "27:19",
+        0
+      ]
+    },
+    "class_type": "CLIPVisionEncode",
+    "_meta": {
+      "title": "CLIP Vision Encode (Front)"
+    }
+  },
+  "19_14": {
+    "inputs": {
+      "crop": "none",
+      "clip_vision": [
+        "19_1",
+        1
+      ],
+      "image": [
+        "27:19",
+        1
+      ]
+    },
+    "class_type": "CLIPVisionEncode",
+    "_meta": {
+      "title": "CLIP Vision Encode (Left)"
+    }
+  },
+  "19_15": {
+    "inputs": {
+      "crop": "none",
+      "clip_vision": [
+        "19_1",
+        1
+      ],
+      "image": [
+        "27:19",
+        2
+      ]
+    },
+    "class_type": "CLIPVisionEncode",
+    "_meta": {
+      "title": "CLIP Vision Encode (Back)"
+    }
+  },
+  "19_6": {
+    "inputs": {
+      "front": [
+        "19_13",
+        0
+      ],
+      "left": [
+        "19_14",
+        0
+      ],
+      "back": [
+        "19_15",
+        0
+      ]
+    },
+    "class_type": "Hunyuan3Dv2ConditioningMultiView",
+    "_meta": {
+      "title": "Hunyuan3Dv2ConditioningMultiView"
+    }
+  },
+  "19_7": {
+    "inputs": {
+      "seed": 404750562471968,
+      "steps": 50,
+      "cfg": 8,
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1,
+      "model": [
+        "19_3",
+        0
+      ],
+      "positive": [
+        "19_6",
+        0
+      ],
+      "negative": [
+        "19_6",
+        1
+      ],
+      "latent_image": [
+        "19_4",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler (3D HQ)"
+    }
+  },
+  "19_8": {
+    "inputs": {
+      "num_chunks": 16000,
+      "octree_resolution": 512,
+      "samples": [
+        "19_7",
+        0
+      ],
+      "vae": [
+        "19_1",
+        2
+      ]
+    },
+    "class_type": "VAEDecodeHunyuan3D",
+    "_meta": {
+      "title": "Hunyuan 3D VAE Decode (HQ)"
+    }
+  },
+  "19_9": {
+    "inputs": {
+      "algorithm": "surface net",
+      "threshold": 0.5,
+      "voxel": [
+        "19_8",
+        0
+      ]
+    },
+    "class_type": "VoxelToMesh",
+    "_meta": {
+      "title": "Voxel to Mesh (HQ)"
+    }
+  }
+}

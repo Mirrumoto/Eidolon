@@ -1,0 +1,531 @@
+{
+  "schema": 1,
+  "app": {
+    "name": "Eidolon",
+    "version": "1.0.0"
+  },
+  "requirements": {
+    "min_total_vram_gb": 12,
+    "warn_free_vram_gb": 10,
+    "recommended_vram_gb": 16,
+    "disk_margin_gb": 6,
+    "min_ram_gb": 16
+  },
+  "comfyui": {
+    "version": "0.49.0",
+    "commit": "a9d0f809a72b3987c2eb14592d2d8911493578fa",
+    "url": "https://github.com/comfyanonymous/ComfyUI/archive/a9d0f809a72b3987c2eb14592d2d8911493578fa.zip"
+  },
+  "python": "3.12",
+  "update_url": "",
+  "uv": {
+    "tag": "0.13.10",
+    "url": "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-pc-windows-msvc.zip",
+    "size": 15641577,
+    "sha256": "297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683"
+  },
+  "llama_cpp": {
+    "tag": "b13556",
+    "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13556/llama-b13556-bin-win-vulkan-x64.zip",
+    "size": 31113956,
+    "sha256": "1427802be540f4f67e449f6c846e02d076d7ad7e046dce785116c10d64d16434"
+  },
+  "torch": {
+    "amd": {
+      "index": "https://stable.repo.amd.com/rocm/whl-next/",
+      "extra_template": "torch[device-{gfx}]==2.15.0+rocm10.2.0",
+      "packages": [
+        "torchvision[device-{gfx}]==0.29.2+rocm10.2.0",
+        "torchaudio==2.11.1+rocm10.2.0"
+      ]
+    },
+    "nvidia": {
+      "index": "https://download.pytorch.org/whl/cu132",
+      "packages": [
+        "torch==2.15.0+cu132",
+        "torchvision",
+        "torchaudio"
+      ]
+    }
+  },
+  "amd_supported_gfx": [
+    "gfx1100",
+    "gfx1101",
+    "gfx1102",
+    "gfx1103"
+  ],
+  "amd_name_to_gfx": [
+    {
+      "match": "RX 7900",
+      "gfx": "gfx1100"
+    },
+    {
+      "match": "RX 7800",
+      "gfx": "gfx1101"
+    },
+    {
+      "match": "RX 7700",
+      "gfx": "gfx1101"
+    },
+    {
+      "match": "RX 7600",
+      "gfx": "gfx1102"
+    },
+    {
+      "match": "RX 7500",
+      "gfx": "gfx1102"
+    },
+    {
+      "match": "PRO W7900",
+      "gfx": "gfx1100"
+    },
+    {
+      "match": "PRO W7800",
+      "gfx": "gfx1100"
+    },
+    {
+      "match": "PRO W7700",
+      "gfx": "gfx1101"
+    },
+    {
+      "match": "PRO W7600",
+      "gfx": "gfx1102"
+    },
+    {
+      "match": "PRO W7500",
+      "gfx": "gfx1102"
+    }
+  ],
+  "files": {
+    "uncanny": {
+      "repo": "dawncreates/UnCanny-Photorealism-Chroma-GGUF",
+      "revision": "f7bfdfb6964354a7a129654e9317139dafa9c66b",
+      "path": "UnCanny_v1.3_float8_e4m3fn_scaled_learned_svd.safetensors",
+      "url": "https://huggingface.co/dawncreates/UnCanny-Photorealism-Chroma-GGUF/resolve/f7bfdfb6964354a7a129654e9317139dafa9c66b/UnCanny_v1.3_float8_e4m3fn_scaled_learned_svd.safetensors",
+      "size": 8902171990,
+      "sha256": "599ab6222173a4f552b5dfa553caad00a43223abb18917ac45d4c08391b5a1ce",
+      "dest": "ComfyUI/models/diffusion_models/UnCanny_v1.3_float8_e4m3fn_scaled_learned_svd.safetensors",
+      "license": "apache-2.0"
+    },
+    "chroma_base": {
+      "repo": "silveroxides/Chroma1-HD-fp8-scaled",
+      "revision": "fbe39b414a315a02558ec25a3a55b14db1f6599f",
+      "path": "Chroma1-HD-fp8mixed.safetensors",
+      "url": "https://huggingface.co/silveroxides/Chroma1-HD-fp8-scaled/resolve/fbe39b414a315a02558ec25a3a55b14db1f6599f/Chroma1-HD-fp8mixed.safetensors",
+      "size": 9193379316,
+      "sha256": "a2928ca6075f308f4d5e2182e2b96120fa8ad270ec6ea9b1b5c724c85c49a575",
+      "dest": "ComfyUI/models/diffusion_models/Chroma1-HD-fp8mixed.safetensors",
+      "license": "apache-2.0"
+    },
+    "t5xxl": {
+      "repo": "comfyanonymous/flux_text_encoders",
+      "revision": "6af2a98e3f615bdfa612fbd85da93d1ed5f69ef5",
+      "path": "t5xxl_fp8_e4m3fn_scaled.safetensors",
+      "url": "https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/6af2a98e3f615bdfa612fbd85da93d1ed5f69ef5/t5xxl_fp8_e4m3fn_scaled.safetensors",
+      "size": 5157348688,
+      "sha256": "a498f0485dc9536735258018417c3fd7758dc3bccc0a645feaa472b34955557a",
+      "dest": "ComfyUI/models/text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors",
+      "license": "apache-2.0"
+    },
+    "ae": {
+      "repo": "Comfy-Org/z_image_turbo",
+      "revision": "6fc90a3b1b653e935a0d175e260736de25b84df5",
+      "path": "split_files/vae/ae.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/6fc90a3b1b653e935a0d175e260736de25b84df5/split_files/vae/ae.safetensors",
+      "size": 335304388,
+      "sha256": "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38",
+      "dest": "ComfyUI/models/vae/ae.safetensors",
+      "license": "apache-2.0"
+    },
+    "chroma_controlnet": {
+      "repo": "ABDALLALSWAITI/FLUX.1-dev-ControlNet-Union-Pro-2.0-fp8",
+      "revision": "4d157d774ef491eb878e0b86397dd96a1ca80496",
+      "path": "diffusion_pytorch_model.safetensors",
+      "url": "https://huggingface.co/ABDALLALSWAITI/FLUX.1-dev-ControlNet-Union-Pro-2.0-fp8/resolve/4d157d774ef491eb878e0b86397dd96a1ca80496/diffusion_pytorch_model.safetensors",
+      "size": 2140902936,
+      "sha256": "393fc2a298b93ffe39f2db3f0d2ce11dfba62d44b7aa3c1dd3380d4a1be04deb",
+      "dest": "ComfyUI/models/controlnet/diffusion_pytorch_model_fp8.safetensors",
+      "license": "flux-1-dev-non-commercial"
+    },
+    "zimage_standard": {
+      "repo": "Comfy-Org/z_image_turbo",
+      "revision": "6fc90a3b1b653e935a0d175e260736de25b84df5",
+      "path": "split_files/diffusion_models/z_image_turbo_bf16.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/6fc90a3b1b653e935a0d175e260736de25b84df5/split_files/diffusion_models/z_image_turbo_bf16.safetensors",
+      "size": 12309866400,
+      "sha256": "2407613050b809ffdff18a4ac99af83ea6b95443ecebdf80e064a79c825574a6",
+      "dest": "ComfyUI/models/diffusion_models/z_image_turbo_bf16.safetensors",
+      "license": "apache-2.0"
+    },
+    "zimage_uncensored": {
+      "repo": "tewea/z_image_turbo_bf16_nsfw",
+      "revision": "f07dbf0c7b2cf0f614a12f0d974cda820b04eb5a",
+      "path": "z_image_turbo_bf16_nsfw_v2.safetensors",
+      "url": "https://huggingface.co/tewea/z_image_turbo_bf16_nsfw/resolve/f07dbf0c7b2cf0f614a12f0d974cda820b04eb5a/z_image_turbo_bf16_nsfw_v2.safetensors",
+      "size": 12566033952,
+      "sha256": "c011d23d83978ec8e6363ee619f142b5ab3b2bf4d3f5182579ffff603c5a8e9a",
+      "dest": "ComfyUI/models/diffusion_models/z_image_turbo_bf16_nsfw_v2.safetensors",
+      "license": "apache-2.0"
+    },
+    "qwen3_4b_te": {
+      "repo": "Comfy-Org/z_image_turbo",
+      "revision": "6fc90a3b1b653e935a0d175e260736de25b84df5",
+      "path": "split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/6fc90a3b1b653e935a0d175e260736de25b84df5/split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors",
+      "size": 5631994051,
+      "sha256": "72450b19758172c5a7273cf7de729d1c17e7f434a104a00167624cba94f68f15",
+      "dest": "ComfyUI/models/text_encoders/qwen_3_4b_fp8_mixed.safetensors",
+      "license": "apache-2.0"
+    },
+    "zimage_controlnet": {
+      "repo": "alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union",
+      "revision": "01c794d57ff16844b24d0580471fa9d686e7a465",
+      "path": "Z-Image-Turbo-Fun-Controlnet-Union.safetensors",
+      "url": "https://huggingface.co/alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union/resolve/01c794d57ff16844b24d0580471fa9d686e7a465/Z-Image-Turbo-Fun-Controlnet-Union.safetensors",
+      "size": 3101572408,
+      "sha256": "86c085c0d7853f12ce5183499934b54d08371c60f549c5a6b20615cd23989388",
+      "dest": "ComfyUI/models/model_patches/Z-Image-Turbo-Fun-Controlnet-Union.safetensors",
+      "license": "apache-2.0"
+    },
+    "sdxl_standard": {
+      "repo": "stabilityai/stable-diffusion-xl-base-1.0",
+      "revision": "462165984030d82259a11f4367a4eed129e94a7b",
+      "path": "sd_xl_base_1.0.safetensors",
+      "url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/462165984030d82259a11f4367a4eed129e94a7b/sd_xl_base_1.0.safetensors",
+      "size": 6938078334,
+      "sha256": "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b",
+      "dest": "ComfyUI/models/checkpoints/sd_xl_base_1.0.safetensors",
+      "license": "openrail++"
+    },
+    "sdxl_uncensored": {
+      "repo": "xxxpo13/LUSTIFY_SDXL",
+      "revision": "48c860f06d94174fb8e1469477630b53a8f16660",
+      "path": "lustifySDXLNSFW_endgame.safetensors",
+      "url": "https://huggingface.co/xxxpo13/LUSTIFY_SDXL/resolve/48c860f06d94174fb8e1469477630b53a8f16660/lustifySDXLNSFW_endgame.safetensors",
+      "size": 6938043264,
+      "sha256": "8c7b3ca29623c55c876fea72723ab5d464d8606c60056caae40cfbc173beb1f1",
+      "dest": "ComfyUI/models/checkpoints/lustifySDXLNSFW_endgame.safetensors",
+      "license": "openrail"
+    },
+    "sdxl_controlnet": {
+      "repo": "xinsir/controlnet-openpose-sdxl-1.0",
+      "revision": "23f966cd5cfdd3f7729c903e243d87152162d2b7",
+      "path": "diffusion_pytorch_model.safetensors",
+      "url": "https://huggingface.co/xinsir/controlnet-openpose-sdxl-1.0/resolve/23f966cd5cfdd3f7729c903e243d87152162d2b7/diffusion_pytorch_model.safetensors",
+      "size": 2502139104,
+      "sha256": "b8524e557a7df60d081f5d4a0eb109967d107df217943bf88c2d99b9ebcc06c5",
+      "dest": "ComfyUI/models/controlnet/controlnet-openpose-sdxl-1.0.safetensors",
+      "license": "apache-2.0"
+    },
+    "hunyuan3d": {
+      "repo": "tencent/Hunyuan3D-2mv",
+      "revision": "3a761b539b29fe4ff64714813aa9560fd66f5de0",
+      "path": "hunyuan3d-dit-v2-mv/model.fp16.safetensors",
+      "url": "https://huggingface.co/tencent/Hunyuan3D-2mv/resolve/3a761b539b29fe4ff64714813aa9560fd66f5de0/hunyuan3d-dit-v2-mv/model.fp16.safetensors",
+      "size": 4928151562,
+      "sha256": "d36f5881bcdc56726b73e517cd444c13c60732431622da7268145355c8d38e9c",
+      "dest": "ComfyUI/models/checkpoints/hunyuan3d-dit-v2-mv_fp16.safetensors",
+      "license": "tencent-hunyuan-community"
+    },
+    "birefnet": {
+      "repo": "Comfy-Org/BiRefNet-v2",
+      "revision": "cdde562a53680d340ea4ce19dd645c9b4d5079ea",
+      "path": "background_removal/birefnet_v2_dis5k_bf16.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/BiRefNet-v2/resolve/cdde562a53680d340ea4ce19dd645c9b4d5079ea/background_removal/birefnet_v2_dis5k_bf16.safetensors",
+      "size": 624812706,
+      "sha256": "173c6334faa6e6622a08fbc7ecc69187ccf797323006be9cd51aae31d85a18e1",
+      "dest": "ComfyUI/models/background_removal/birefnet_v2_dis5k_bf16.safetensors",
+      "license": "other"
+    },
+    "llm_small_standard": {
+      "repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+      "revision": "a06e946bb6b655725eafa393f4a9745d460374c9",
+      "path": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+      "url": "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+      "size": 2497281120,
+      "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+      "dest": "llm/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+      "license": "apache-2.0"
+    },
+    "llm_small_uncensored": {
+      "repo": "mradermacher/Huihui-Qwen3-4B-Instruct-2507-abliterated-GGUF",
+      "revision": "c9e90669eeb205d5af35c28a3e9983fc9293c2ec",
+      "path": "Huihui-Qwen3-4B-Instruct-2507-abliterated.Q4_K_M.gguf",
+      "url": "https://huggingface.co/mradermacher/Huihui-Qwen3-4B-Instruct-2507-abliterated-GGUF/resolve/c9e90669eeb205d5af35c28a3e9983fc9293c2ec/Huihui-Qwen3-4B-Instruct-2507-abliterated.Q4_K_M.gguf",
+      "size": 2497281312,
+      "sha256": "b1324e2f1bd2e0610d591f54f93e38d90b187f69d1f215f4cace349eade678d7",
+      "dest": "llm/models/Huihui-Qwen3-4B-Instruct-2507-abliterated.Q4_K_M.gguf",
+      "license": "apache-2.0"
+    },
+    "llm_medium_standard": {
+      "repo": "unsloth/Qwen3-8B-GGUF",
+      "revision": "a6adef130ffb23ddaf1a62fec9dced968c9bc482",
+      "path": "Qwen3-8B-Q4_K_M.gguf",
+      "url": "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/a6adef130ffb23ddaf1a62fec9dced968c9bc482/Qwen3-8B-Q4_K_M.gguf",
+      "size": 5027784512,
+      "sha256": "120307ba529eb2439d6c430d94104dabd578497bc7bfe7e322b5d9933b449bd4",
+      "dest": "llm/models/Qwen3-8B-Q4_K_M.gguf",
+      "license": "apache-2.0"
+    },
+    "llm_medium_uncensored": {
+      "repo": "bartowski/mlabonne_Qwen3-8B-abliterated-GGUF",
+      "revision": "0e66e6f836c802246b69941780ec8ef32670dc09",
+      "path": "mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf",
+      "url": "https://huggingface.co/bartowski/mlabonne_Qwen3-8B-abliterated-GGUF/resolve/0e66e6f836c802246b69941780ec8ef32670dc09/mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf",
+      "size": 5027784288,
+      "sha256": "361557e69ad101ee22b1baf427283b7ddcf81bc7532b8cee8ac2c6b4d1b81ead",
+      "dest": "llm/models/mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf",
+      "license": "apache-2.0"
+    }
+  },
+  "common_files": [
+    "hunyuan3d",
+    "birefnet"
+  ],
+  "image_models": {
+    "chroma": {
+      "title": "Chroma (UnCanny / Chroma1-HD)",
+      "tagline": "Best realism and the most faithful pose lock. Slowest and heaviest.",
+      "strengths": [
+        "Most realistic skin, fabric and anatomy",
+        "Follows long, detailed descriptions closely",
+        "Best fit for the 3-view turnaround sheet"
+      ],
+      "weaknesses": [
+        "Needs the most VRAM (16 GB recommended)",
+        "Slowest option, roughly a minute or more per sheet",
+        "Largest download"
+      ],
+      "min_total_vram_gb": 12,
+      "recommended_vram_gb": 16,
+      "workflow": "chroma.json",
+      "prompt_style": "t5",
+      "shared_files": [
+        "t5xxl",
+        "ae",
+        "chroma_controlnet"
+      ],
+      "variant_by": "choice",
+      "default_variant": "uncanny",
+      "variants": {
+        "uncanny": {
+          "label": "UnCanny v1.3 (photographic look)",
+          "files": [
+            "uncanny"
+          ],
+          "overrides": [
+            {
+              "node": "21",
+              "input": "unet_name",
+              "value": "UnCanny_v1.3_float8_e4m3fn_scaled_learned_svd.safetensors"
+            }
+          ]
+        },
+        "base": {
+          "label": "Chroma1-HD (unmodified base model)",
+          "files": [
+            "chroma_base"
+          ],
+          "overrides": [
+            {
+              "node": "21",
+              "input": "unet_name",
+              "value": "Chroma1-HD-fp8mixed.safetensors"
+            }
+          ]
+        }
+      },
+      "content_note": "Chroma has no safety filter in either version, so the Standard / Uncensored switch does not change it.",
+      "activation_gb": 3.0
+    },
+    "zimage": {
+      "title": "Z-Image-Turbo",
+      "tagline": "Fast, sharp and lighter than Chroma. A good all-round choice.",
+      "strengths": [
+        "Very fast (about 8 steps)",
+        "Good detail and lighting",
+        "Moderate VRAM use"
+      ],
+      "weaknesses": [
+        "Ignores the negative prompt, so unwanted items cannot be excluded",
+        "Pose lock is a little looser than Chroma",
+        "Less photographic than UnCanny"
+      ],
+      "min_total_vram_gb": 12,
+      "recommended_vram_gb": 12,
+      "workflow": "zimage.json",
+      "prompt_style": "qwen",
+      "shared_files": [
+        "qwen3_4b_te",
+        "ae",
+        "zimage_controlnet"
+      ],
+      "variant_by": "content",
+      "variants": {
+        "standard": {
+          "label": "Z-Image-Turbo (unmodified)",
+          "files": [
+            "zimage_standard"
+          ],
+          "overrides": [
+            {
+              "node": "21",
+              "input": "unet_name",
+              "value": "z_image_turbo_bf16.safetensors"
+            }
+          ]
+        },
+        "uncensored": {
+          "label": "Z-Image-Turbo NSFW v2 (uncensored fine-tune)",
+          "files": [
+            "zimage_uncensored"
+          ],
+          "overrides": [
+            {
+              "node": "21",
+              "input": "unet_name",
+              "value": "z_image_turbo_bf16_nsfw_v2.safetensors"
+            }
+          ]
+        }
+      },
+      "low_vram_overrides": [
+        {
+          "node": "21",
+          "input": "weight_dtype",
+          "value": "fp8_e4m3fn"
+        }
+      ],
+      "activation_gb": 2.5
+    },
+    "sdxl": {
+      "title": "SDXL",
+      "tagline": "The lightest and most compatible option. Lowest anatomical precision.",
+      "strengths": [
+        "Runs comfortably on 12 GB",
+        "Fast",
+        "Smallest downloads"
+      ],
+      "weaknesses": [
+        "Weaker hands, feet and proportions",
+        "Needs shorter, tag-style prompts",
+        "Pose lock and view consistency are the least reliable"
+      ],
+      "min_total_vram_gb": 12,
+      "recommended_vram_gb": 12,
+      "workflow": "sdxl.json",
+      "prompt_style": "sdxl",
+      "shared_files": [
+        "sdxl_controlnet"
+      ],
+      "variant_by": "content",
+      "variants": {
+        "standard": {
+          "label": "Stable Diffusion XL 1.0 base (unmodified)",
+          "files": [
+            "sdxl_standard"
+          ],
+          "overrides": [
+            {
+              "node": "21",
+              "input": "ckpt_name",
+              "value": "sd_xl_base_1.0.safetensors"
+            }
+          ]
+        },
+        "uncensored": {
+          "label": "Lustify SDXL (uncensored photographic fine-tune)",
+          "files": [
+            "sdxl_uncensored"
+          ],
+          "overrides": [
+            {
+              "node": "21",
+              "input": "ckpt_name",
+              "value": "lustifySDXLNSFW_endgame.safetensors"
+            }
+          ]
+        }
+      },
+      "activation_gb": 2.0,
+      "large_supported": false,
+      "large_note": "SDXL is trained for roughly 1 megapixel, so the large size tends to repeat or distort the figures."
+    }
+  },
+  "llms": {
+    "small": {
+      "title": "Small (about 4B)",
+      "tagline": "Fast and light. Good for turning a description into a prompt.",
+      "vram_gb": 3.5,
+      "variants": {
+        "standard": {
+          "label": "Qwen3 4B Instruct",
+          "file": "llm_small_standard"
+        },
+        "uncensored": {
+          "label": "Qwen3 4B Instruct (abliterated)",
+          "file": "llm_small_uncensored"
+        }
+      },
+      "kv_gb": 0.6
+    },
+    "medium": {
+      "title": "Medium (about 8B)",
+      "tagline": "Follows instructions better. Needs a little more room.",
+      "vram_gb": 6.0,
+      "variants": {
+        "standard": {
+          "label": "Qwen3 8B",
+          "file": "llm_medium_standard"
+        },
+        "uncensored": {
+          "label": "Qwen3 8B (abliterated)",
+          "file": "llm_medium_uncensored"
+        }
+      },
+      "kv_gb": 0.9
+    }
+  },
+  "licenses": [
+    {
+      "id": "hunyuan",
+      "title": "Tencent Hunyuan3D-2mv Community License",
+      "url": "https://huggingface.co/tencent/Hunyuan3D-2mv/blob/main/LICENSE",
+      "summary": "Used to build the 3D model. The license excludes use in the European Union, United Kingdom and South Korea, and has limits for very large services. Required.",
+      "required": true
+    },
+    {
+      "id": "flux",
+      "title": "FLUX.1 [dev] Non-Commercial License (Chroma ControlNet)",
+      "url": "https://huggingface.co/black-forest-labs/FLUX.1-dev/blob/main/LICENSE.md",
+      "summary": "The Chroma pose ControlNet is derived from FLUX.1 dev. Output use is non-commercial unless you hold a separate license.",
+      "required": false,
+      "applies_to": [
+        "chroma"
+      ]
+    },
+    {
+      "id": "openrail",
+      "title": "CreativeML OpenRAIL / OpenRAIL++ (SDXL models)",
+      "url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md",
+      "summary": "Allows broad use but forbids specific harmful uses, including generating content that exploits or harms others.",
+      "required": false,
+      "applies_to": [
+        "sdxl"
+      ]
+    },
+    {
+      "id": "models",
+      "title": "Other model licenses (Apache-2.0 and similar)",
+      "url": "https://huggingface.co",
+      "summary": "Chroma, UnCanny, Z-Image-Turbo, Qwen3, BiRefNet and the ControlNets are published under permissive licenses. Each download page lists its exact terms. You are responsible for how you use generated content.",
+      "required": true
+    }
+  ],
+  "vram_model": {
+    "runtime_overhead_gb": 0.7,
+    "decode_3d_gb": 4.0,
+    "vae_gb": 0.3,
+    "assumed_other_use_gb": 1.0
+  }
+}
