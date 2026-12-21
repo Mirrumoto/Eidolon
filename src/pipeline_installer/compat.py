@@ -76,16 +76,17 @@ def default_gpu(report: HardwareReport, manifest: Manifest) -> Optional[GpuInfo]
     return max(candidates, key=lambda g: (g.total_gb, g.free_gb or 0), default=None)
 
 
+def model_fit(total_gb: float, manifest: Manifest, model_id: str) -> Availability:
+    model = manifest.image_models[model_id]
+    if total_gb < float(model["min_total_vram_gb"]):
+        return Availability(False, f"Needs at least {model['min_total_vram_gb']} GB of video memory; your card has {total_gb:.0f} GB.")
+    if total_gb < float(model["recommended_vram_gb"]):
+        return Availability(True, f"Works on your {total_gb:.0f} GB card but is slower ({model['recommended_vram_gb']} GB or more is recommended).", warn=True)
+    return Availability(True)
+
+
 def model_availability(gpu: GpuInfo, manifest: Manifest) -> dict[str, Availability]:
-    out: dict[str, Availability] = {}
-    for model_id, model in manifest.image_models.items():
-        if gpu.total_gb < float(model["min_total_vram_gb"]):
-            out[model_id] = Availability(False, f"Needs at least {model['min_total_vram_gb']} GB of video memory.")
-        elif gpu.total_gb < float(model["recommended_vram_gb"]):
-            out[model_id] = Availability(True, f"Works on your {gpu.total_gb:.0f} GB card but is slower ({model['recommended_vram_gb']} GB or more is recommended).", warn=True)
-        else:
-            out[model_id] = Availability(True)
-    return out
+    return {model_id: model_fit(gpu.total_gb, manifest, model_id) for model_id in manifest.image_models}
 
 
 def needs_low_vram(total_gb: float, manifest: Manifest, model_id: str) -> bool:

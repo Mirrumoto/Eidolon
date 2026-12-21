@@ -336,3 +336,94 @@ def test_titles_use_the_new_name(app, tmp_path, no_services):
     wiz = WizardWindow(state)
     assert wiz.windowTitle().startswith("Eidolon Setup")
     wiz.close()
+
+
+# -- switching image models -------------------------------------------------------------------------
+def open_dialog(win, cfg, total):
+    from pipeline_installer.gui.model_dialog import ModelDialog
+
+    dlg = ModelDialog(cfg, win.manifest, total)
+    dlg.switched.connect(win._model_switched)
+    return dlg
+
+
+def test_model_dialog_greys_out_models_that_do_not_fit(app, tmp_path, no_services, monkeypatch):
+    from pipeline_installer.gui.model_dialog import ModelDialog
+
+    manifest = Manifest.load()
+    monkeypatch.setitem(manifest.image_models["chroma"], "min_total_vram_gb", 20)
+    cfg = make_cfg(tmp_path, False, vram=16.0)
+    dlg = ModelDialog(cfg, manifest, 16.0)
+    assert not dlg.buttons[("chroma", "uncanny")].isEnabled() and not dlg.buttons[("chroma", "base")].isEnabled()
+    assert dlg.buttons[("zimage", "standard")].isEnabled() and dlg.buttons[("sdxl", "uncensored")].isEnabled()
+    assert dlg.buttons[("zimage", "standard")].text() == "Install and use"
+    dlg.close()
+
+
+def test_dialog_marks_the_model_in_use(app, tmp_path, no_services):
+    from pipeline_installer.gui.model_dialog import ModelDialog
+
+    dlg = ModelDialog(make_cfg(tmp_path, False), Manifest.load(), 24.0)
+    assert dlg.buttons[("chroma", "uncanny")].text() == "In use" and not dlg.buttons[("chroma", "uncanny")].isEnabled()
+    assert dlg.buttons[("chroma", "base")].isEnabled()
+    dlg.close()
+
+
+def test_install_and_switch_model_updates_the_app(app, tmp_path, no_services, fake_downloads, monkeypatch):
+    from pipeline_installer.runtime.prompts import example_prompts
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    cfg = make_cfg(tmp_path, False, vram=24.0)
+    win = app_window.MainWindow(cfg)
+    assert wait_for(app, lambda: win.ready)
+    assert win.resolution_key == "large" and win.neg_note.isHidden()
+
+    dlg = open_dialog(win, cfg, 24.0)
+    dlg.buttons[("sdxl", "standard")].click()
+    assert dlg.busy
+    assert wait_for(app, lambda: not dlg.busy)
+
+    assert (cfg.image_model, cfg.variant, cfg.prompt_style) == ("sdxl", "standard", "sdxl")
+    assert "sd_xl_base_1.0.safetensors" in fake_downloads
+    assert "Stable Diffusion XL" in win.model_btn.text()
+    assert win.pos_edit.toPlainText() == example_prompts("sdxl", win.canvas)[0]
+    assert win.resolution_key == "standard" and not win.res_buttons["large"].isEnabled()  # SDXL cannot do the large sheet
+    assert dlg.buttons[("sdxl", "standard")].text() == "In use" and "Done" in dlg.message.text()
+    assert json.loads(cfg.workflow_path.read_text(encoding="utf-8"))["21"]["inputs"]["ckpt_name"] == "sd_xl_base_1.0.safetensors"
+    dlg.close()
+
+    # An already-installed model switches without a download, and the prompt's frame size follows the sheet size.
+    for fid in win.manifest.model_file_ids("zimage", "standard"):
+        (tmp_path / win.manifest.file(fid).dest).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / win.manifest.file(fid).dest).write_bytes(b"x")
+    dlg = open_dialog(win, cfg, 24.0)
+    assert dlg.buttons[("zimage", "standard")].text() == "Use"
+    dlg.buttons[("zimage", "standard")].click()
+    assert wait_for(app, lambda: not dlg.busy)
+    assert not win.neg_note.isHidden() and win.res_buttons["large"].isEnabled()
+    assert "1152x768 frame" in win.pos_edit.toPlainText()
+    dlg.close()
+    win.close()
+
+
+def test_declined_download_changes_nothing(app, tmp_path, no_services, fake_downloads, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.No)
+    cfg = make_cfg(tmp_path, False)
+    win = app_window.MainWindow(cfg)
+    dlg = open_dialog(win, cfg, 24.0)
+    dlg.buttons[("sdxl", "standard")].click()
+    assert not dlg.busy and fake_downloads == [] and cfg.image_model == "chroma"
+    dlg.close()
+    win.close()
+
+
+def test_models_cannot_be_switched_while_generating(app, tmp_path, no_services, monkeypatch):
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: shown.append(a))
+    opened = []
+    monkeypatch.setattr(app_window, "ModelDialog", lambda *a, **k: opened.append(1))
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    win.generating = True
+    win._open_models()
+    assert shown and not opened
+    win.close()

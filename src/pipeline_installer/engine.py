@@ -21,6 +21,7 @@ from .hardware import GpuInfo, HardwareReport, disk_free_gb
 from .manifest import Manifest
 from .paths import assets_path, data_path
 from .plan import ENV_ESTIMATE_GB, DownloadItem, InstallPlan, Selection, build_plan
+from .switcher import build_workflow
 
 ProgressFn = Callable[[float, str, str], None]  # overall fraction 0..1, step label, detail
 LogFn = Callable[[str], None]
@@ -270,12 +271,7 @@ class InstallEngine:
         (self.root / "tools").mkdir(exist_ok=True)
         shutil.copy2(assets_path("scripts", "generate_openpose_strip.py"), self.root / "tools")
 
-        wf = json.loads(assets_path("workflows", model["workflow"]).read_text(encoding="utf-8"))
-        overrides = list(model["variants"][variant_key]["overrides"])
-        if needs_low_vram_overrides(self.gpu, self.manifest, self.sel.image_model):
-            overrides += model.get("low_vram_overrides", [])
-        for ov in overrides:
-            wf[ov["node"]]["inputs"][ov["input"]] = ov["value"]
+        wf = build_workflow(self.manifest, self.sel.image_model, variant_key, needs_low_vram_overrides(self.gpu, self.manifest, self.sel.image_model))
         (self.root / "workflows").mkdir(exist_ok=True)
         (self.root / "workflows" / "text_to_3d_api.json").write_text(json.dumps(wf, indent=2), encoding="utf-8")
 

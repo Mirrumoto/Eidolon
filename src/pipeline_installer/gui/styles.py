@@ -70,6 +70,7 @@ QLabel#muted { color: $muted; }
 QLabel#warn { color: $warn; }
 QLabel#bad { color: $err; }
 QLabel#good { color: $ok; }
+QLabel:disabled, QLabel#heading:disabled, QLabel#muted:disabled { color: $faint; }
 QLabel#badge { background: $accent_tint; color: $accent; border-radius: 14px; font-weight: 600; }
 
 QFrame#header { background: $panel; border: none; border-bottom: 1px solid $border; }

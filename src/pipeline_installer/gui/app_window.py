@@ -27,6 +27,7 @@ from ..runtime.progress import Snapshot
 from ..runtime.services import ServiceManager
 from ..updates import check_for_updates
 from ..vram import best_resolution, resolution_options
+from .model_dialog import ModelDialog
 from .styles import ACCENT, ELEV, ERR, FAINT, MUTED, OK, TEXT, WARN, apply_theme, apply_window_chrome, repolish
 from .widgets import ImageView, make_disclosure
 
@@ -72,6 +73,8 @@ class MainWindow(QMainWindow):
         self.cancel = threading.Event()
         self.last: Optional[RunResult] = None
         self.ready = False
+        self.generating = False
+        self.shown_style = cfg.prompt_style
         self.manifest = Manifest.load()
         self.gpu_total_gb = self._gpu_total()
         self.res_options = self._resolution_options()
@@ -141,6 +144,10 @@ class MainWindow(QMainWindow):
         self.svc_label = QLabel("")
         self.svc_label.setTextFormat(Qt.RichText)
         self.svc_label.setObjectName("muted")
+        self.model_btn = QPushButton(self._model_button_text())
+        self.model_btn.setObjectName("ghost")
+        self.model_btn.setToolTip("Install other image models and switch between them")
+        self.model_btn.clicked.connect(self._open_models)
         more = QPushButton("•••")
         more.setObjectName("ghost")
         more.setToolTip("Folders, updates and about")
@@ -149,11 +156,22 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
         row.addWidget(self.svc_label)
         row.addSpacing(8)
+        row.addWidget(self.model_btn)
         row.addWidget(more)
         return bar
 
+    def _model_label(self) -> str:
+        return self.manifest.image_models[self.cfg.image_model]["variants"][self.cfg.variant]["label"]
+
+    def _model_button_text(self) -> str:
+        return f"Model: {self._model_label()}  \u25be"
+
     def _build_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(parent)
+        models = QAction("Image models...", menu)
+        models.triggered.connect(self._open_models)
+        menu.addAction(models)
+        menu.addSeparator()
         for text, fn in (
             ("Open output folder", lambda: self._open_path(self.cfg.comfy_dir / "output")),
             ("Open install folder", lambda: self._open_path(self.cfg.root)),
@@ -266,11 +284,11 @@ class MainWindow(QMainWindow):
         self.neg_edit.setMinimumHeight(90)
         self.neg_edit.setMaximumHeight(130)
         al.addWidget(self.neg_edit)
-        if self.cfg.image_model == "zimage":
-            note = QLabel("Z-Image-Turbo ignores the negative prompt. Put everything you want in the positive prompt.")
-            note.setObjectName("warn")
-            note.setWordWrap(True)
-            al.addWidget(note)
+        self.neg_note = QLabel("Z-Image-Turbo ignores the negative prompt. Put everything you want in the positive prompt.")
+        self.neg_note.setObjectName("warn")
+        self.neg_note.setWordWrap(True)
+        self.neg_note.setVisible(self.cfg.image_model == "zimage")
+        al.addWidget(self.neg_note)
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addWidget(self._caption("Seed"))
@@ -432,6 +450,34 @@ class MainWindow(QMainWindow):
                 edit.setPlainText(text.replace(f"{old_w}x{old_h} frame", f"{new_w}x{new_h} frame"))
         self._refresh_res_note()
 
+    # -- image models ---------------------------------------------------------
+    def _open_models(self) -> None:
+        if self.generating:
+            QMessageBox.information(self, APP_TITLE, "Wait for the current model to finish (or cancel it) before switching image models.")
+            return
+        dlg = ModelDialog(self.cfg, self.manifest, self.gpu_total_gb, self)
+        dlg.switched.connect(self._model_switched)
+        dlg.exec()
+
+    def _model_switched(self) -> None:
+        """The install config and workflow file already describe the new model; bring the screen in line."""
+        old_style, self.shown_style = self.shown_style, self.cfg.prompt_style
+        if self.shown_style != old_style:  # each model family is prompted differently
+            pos, neg = build_prompts(self.spec, self.cfg.prompt_style, self.canvas) if self.spec else example_prompts(self.cfg.prompt_style, self.canvas)
+            self.pos_edit.setPlainText(pos)
+            self.neg_edit.setPlainText(neg)
+        self.workflow = json.loads(self.cfg.workflow_path.read_text(encoding="utf-8"))
+        self.res_options = self._resolution_options()
+        for key, rb in self.res_buttons.items():
+            rb.setEnabled(self.res_options[key].enabled)
+            rb.setToolTip(self.res_options[key].note)
+        key = self.resolution_key if self.res_options[self.resolution_key].enabled else best_resolution(self.res_options)
+        self.res_buttons[key].setChecked(True)
+        self._refresh_res_note()
+        self.neg_note.setVisible(self.cfg.image_model == "zimage")
+        self.model_btn.setText(self._model_button_text())
+        self.statusBar().showMessage(f"Switched to {self._model_label()}.", 8000)
+
     # -- services -------------------------------------------------------------
     def _update_service_label(self) -> None:
         parts = [("Image engine", self.comfy_state)]
@@ -570,6 +616,7 @@ class MainWindow(QMainWindow):
             return
         workflow = json.loads(self.cfg.workflow_path.read_text(encoding="utf-8"))
         self.cancel.clear()
+        self.generating = True
         self.gen_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
         self.preview_stack.setCurrentIndex(1)
@@ -617,6 +664,7 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(False)
 
     def _gen_done(self) -> None:
+        self.generating = False
         for key, rb in self.res_buttons.items():
             rb.setEnabled(self.res_options[key].enabled)
         self.bar.setRange(0, 1000)
