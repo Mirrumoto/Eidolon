@@ -20,6 +20,7 @@ from ..compat import Availability
 from ..config import InstallConfig
 from ..hardware import detect_hardware
 from ..manifest import Manifest
+from ..runtime.glb import load_glb
 from ..runtime.llm import LlmClient, LlmError, is_unavailable
 from ..runtime.orchestrator import Cancelled, PipelineError, RunResult, run_pipeline
 from ..runtime.prompts import RESOLUTIONS, CharacterSpec, build_prompts, example_prompts
@@ -28,6 +29,7 @@ from ..runtime.services import ServiceManager
 from ..updates import check_for_updates
 from ..vram import best_resolution, resolution_options
 from .model_dialog import ModelDialog
+from .model_view import ModelView
 from .styles import ACCENT, ELEV, ERR, FAINT, MUTED, OK, TEXT, WARN, apply_theme, apply_window_chrome, repolish
 from .widgets import ImageView, make_disclosure
 
@@ -72,6 +74,7 @@ class MainWindow(QMainWindow):
         self.workers: list[FuncWorker] = []
         self.cancel = threading.Event()
         self.last: Optional[RunResult] = None
+        self.model_view: Optional[ModelView] = None
         self.ready = False
         self.generating = False
         self.shown_style = cfg.prompt_style
@@ -339,7 +342,22 @@ class MainWindow(QMainWindow):
         self.preview_stack.addWidget(self.image_view)
         self.preview_stack.addWidget(self._progress_page())
         sl.addWidget(self.preview_stack)
-        lay.addWidget(stage, 1)
+        lay.addWidget(stage, 3)
+
+        lay.addWidget(self._caption("3D model  \u00b7  drag to turn, scroll to zoom, double-click to reset"))
+        model_stage = QFrame()
+        model_stage.setObjectName("stage")
+        model_stage.setMinimumHeight(220)
+        ml = QVBoxLayout(model_stage)
+        ml.setContentsMargins(4, 4, 4, 4)
+        self.model_stack = QStackedWidget()
+        self.model_note = QLabel("The 3D model will spin here once it is generated.")
+        self.model_note.setObjectName("muted")
+        self.model_note.setAlignment(Qt.AlignCenter)
+        self.model_note.setWordWrap(True)
+        self.model_stack.addWidget(self.model_note)
+        ml.addWidget(self.model_stack)
+        lay.addWidget(model_stage, 2)
 
         self.result_label = QLabel("")
         self.result_label.setTextFormat(Qt.RichText)
@@ -684,6 +702,24 @@ class MainWindow(QMainWindow):
                                   f"<span style='color:{MUTED}'>Seeds used: {seeds}</span>")
         self.open_model.setEnabled(True)
         self.open_sheet.setEnabled(bool(result.image_files))
+        self._load_model(result.glb_files[0])
+
+    def _load_model(self, path: Path) -> None:
+        self.model_note.setText("Loading 3D preview...")
+        self.model_stack.setCurrentWidget(self.model_note)
+        self._run_async(lambda: load_glb(path), self._model_loaded, self._model_failed)
+
+    def _model_loaded(self, mesh: Any) -> None:
+        if self.model_view is None:
+            self.model_view = ModelView()  # created on first use so the GL context is only needed once there is a model
+            self.model_view.failed.connect(self._model_failed)
+            self.model_stack.addWidget(self.model_view)
+        self.model_view.set_mesh(mesh)
+        self.model_stack.setCurrentWidget(self.model_view)
+
+    def _model_failed(self, msg: str) -> None:
+        self.model_note.setText(f"The 3D preview is not available: {msg}")
+        self.model_stack.setCurrentWidget(self.model_note)
 
     def _gen_err(self, msg: str) -> None:
         self._gen_done()
