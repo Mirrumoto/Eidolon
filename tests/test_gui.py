@@ -8,7 +8,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import pytest  # noqa: E402
 from PIL import Image  # noqa: E402
 from PySide6.QtCore import QPointF, QMimeData, QUrl, Qt  # noqa: E402
-from PySide6.QtGui import QPixmap  # noqa: E402
+from PySide6.QtGui import QHideEvent, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFrame, QMessageBox  # noqa: E402
 
 from pipeline_installer.config import GpuChoice, InstallConfig, LlmConfig  # noqa: E402
@@ -1200,3 +1200,155 @@ def test_preview_stack_delivers_dropped_urls_to_the_window(app, tmp_path, no_ser
     QApplication.sendEvent(win.preview_stack, QDropEvent(QPointF(5, 5), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
     assert win.image_view.has_image() and win.live_sheet == png and win.tab_buttons["sheet"].isChecked()
     win.close()
+
+
+# -- Pass 6: the first-class 3D tab, viewport controls, Raw / Merged switching -------------------------
+def test_3d_tab_is_first_class_and_skeleton_stays_the_initial_tab(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    # The 3D tab sits beside the others; Skeleton remains the initial checked tab (Pass 1A invariant).
+    assert list(win.tab_buttons) == ["skeleton", "sheet", "cutouts", "model"]
+    assert win.tab_buttons["model"].text() == "3D"
+    assert win.tab_buttons["skeleton"].isChecked() and win.preview_tab == "skeleton"
+    assert win.preview_stack.count() == 4 and win.preview_stack.widget(3) is win.model_page
+    assert win.preview_stack.currentWidget() is win.skeleton_view.parentWidget()
+    # The control bar lives inside the 3D page: camera reset, turntable on by default, three shading
+    # modes with Lit checked, and the mesh switch hidden until a run offers more than one mesh.
+    assert win.model_reset_btn.text() == "Reset camera"
+    assert win.turntable_btn.isCheckable() and win.turntable_btn.isChecked()
+    assert list(win.shading_buttons) == ["lit", "clay", "wireframe"] and win.shading_buttons["lit"].isChecked()
+    assert all(btn.isHidden() for btn in win.model_variant_buttons.values())  # no run yet: nothing to switch
+    # Switching to the 3D tab shows its page inside the shared stack.
+    win.tab_buttons["model"].click()
+    assert win.preview_tab == "model" and win.preview_stack.currentWidget() is win.model_page
+    win.close()
+
+
+def test_glb_drop_and_filmstrip_clicks_reveal_the_3d_tab(app, tmp_path, no_services, monkeypatch):
+    loaded = []
+    monkeypatch.setattr(app_window.MainWindow, "_load_model", lambda self, path: loaded.append(path))
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+
+    # A dropped .glb loads via _load_model and reveals the 3D tab.
+    glb = tmp_path / "dropped.glb"
+    glb.write_bytes(b"glTF")
+    win.tab_buttons["skeleton"].setChecked(True)
+    win._drop_files([glb])
+    assert loaded == [glb] and win.tab_buttons["model"].isChecked()
+    assert win.preview_stack.currentWidget() is win.model_page
+
+    # A filmstrip click on a run that has a mesh focuses the 3D tab.
+    body = tmp_path / "ComfyUI" / "output" / "3d" / "ComfyUI_00021_.glb"
+    body.parent.mkdir(parents=True, exist_ok=True)
+    body.write_bytes(b"glTF")
+    group = app_window.RunGroup(counter=21, files=[body])
+    win.tab_buttons["sheet"].setChecked(True)
+    win._preview_history_run(group)
+    assert win.preview_run is group and loaded == [glb, body]
+    assert win.tab_buttons["model"].isChecked()
+
+    # A run with only images keeps the sheet-first behaviour: the 3D tab is not forced.
+    sheet = _png(tmp_path / "ComfyUI" / "output" / "ComfyUI_00022_.png")
+    image_only = app_window.RunGroup(counter=22, files=[sheet])
+    win.tab_buttons["model"].setChecked(True)
+    win._preview_history_run(image_only)
+    assert win.preview_run is image_only and loaded == [glb, body]  # no mesh: nothing loads
+    assert win.tab_buttons["sheet"].isChecked() and not win.tab_buttons["model"].isChecked()
+    win.close()
+
+
+def test_raw_and_merged_switching_only_offered_when_a_run_has_several_meshes(app, tmp_path, no_services, monkeypatch):
+    loaded = []
+    monkeypatch.setattr(app_window.MainWindow, "_load_model", lambda self, path: loaded.append(path))
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+
+    out = tmp_path / "ComfyUI" / "output"
+    raw = out / "ComfyUI_00012_.glb"
+    merged = out / "ComfyUI_merged_blender_00012_.glb"
+    head = out / "3d" / "ComfyUI_head_00012_.glb"
+    for path in (raw, merged, head):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"glTF")
+
+    # A run with raw + merged: the switch appears and merged (the primary mesh) is selected first.
+    group = app_window.RunGroup(counter=12, files=[raw, merged])
+    win._preview_history_run(group)
+    assert loaded == [merged]  # _primary_glb prefers the merged mesh
+    assert not win.model_variant_buttons["raw"].isHidden() and not win.model_variant_buttons["merged"].isHidden()
+    assert win.model_variant_buttons["head"].isHidden()  # this run has no head pass
+    assert win.model_variant_buttons["merged"].isChecked()
+
+    # Switching to Raw reloads the viewport with the raw mesh; re-clicking it changes nothing.
+    win.model_variant_buttons["raw"].click()
+    assert loaded == [merged, raw] and win._model_variant_current == "raw"
+    win.model_variant_buttons["raw"].click()
+    assert loaded == [merged, raw]
+
+    # The footer's "Open 3D model" follows the variant shown in the viewport.
+    assert win._current_glb() == raw
+
+    # A head mesh joins the switch when the run has one; a single-mesh run hides it entirely.
+    trio = app_window.RunGroup(counter=12, files=[raw, merged, head])
+    win._preview_history_run(trio)
+    assert not win.model_variant_buttons["head"].isHidden() and loaded == [merged, raw, merged]
+    solo = app_window.RunGroup(counter=13, files=[raw])
+    win._preview_history_run(solo)
+    assert all(btn.isHidden() for btn in win.model_variant_buttons.values())
+    assert win._model_variant_current == "raw" and win._current_glb() == raw
+    win.close()
+
+
+def test_model_view_shading_fallback_turntable_and_camera_reset(app):
+    from pipeline_installer.gui import model_view as mv_mod
+
+    view = mv_mod.ModelView()
+    assert view.shading() == "lit"
+    view.set_shading("clay")
+    assert view.shading() == "clay"
+    view.set_shading("wireframe")
+    assert view.shading() == "wireframe"
+    view.set_shading("not-a-mode")  # an unknown name falls back to the default lit look
+    assert view.shading() == "lit"
+
+    # Turntable: a paused viewport does not spin; a spinning one advances by the fixed step.
+    yaw = view.yaw
+    view.set_spinning(False)
+    view._tick()
+    assert view.yaw == yaw and not view.is_spinning()
+    view.set_spinning(True)
+    view._timer.start()  # stand in for a visible tab
+    view._tick()
+    assert view.yaw == (yaw + mv_mod.SPIN_DEG_PER_TICK) % 360.0
+    view.hideEvent(QHideEvent())  # the tab went away: the timer must stop with it
+    assert not view._timer.isActive()
+    view.set_spinning(False)
+    assert not view._timer.isActive()
+
+    # The camera reset restores the default angle (the same action as the double-click).
+    view.yaw, view.pitch, view.zoom = 200.0, -40.0, 2.5
+    view.reset_camera()
+    assert (view.yaw, view.pitch, view.zoom) == (mv_mod.DEFAULT_YAW, mv_mod.DEFAULT_PITCH, 1.0)
+
+
+def test_3d_controls_drive_the_viewport_and_stop_on_close(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    win._model_loaded(object())  # the lazy ModelView appears with the first mesh (never parsed here)
+    view = win.model_view
+    assert view is not None and view.is_spinning()  # the turntable starts on, exactly as it always was
+
+    win.turntable_btn.setChecked(False)  # pausing the turntable reaches the viewport...
+    assert not view.is_spinning() and not view._timer.isActive()
+    win.shading_buttons["wireframe"].click()  # ...and so does a shading switch.
+    assert view.shading() == "wireframe"
+
+    # A fresh load re-applies the user's choices instead of resetting them.
+    win.turntable_btn.setChecked(True)
+    win._model_loaded(object())
+    assert view.is_spinning() and view.shading() == "wireframe"
+
+    # Closing the window stops the turntable cleanly.
+    win.close()
+    assert not view.is_spinning() and not view._timer.isActive()

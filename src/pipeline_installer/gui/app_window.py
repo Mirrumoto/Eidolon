@@ -59,8 +59,12 @@ MULTIPLIER_RANGE = (0.85, 1.30)
 WIRE_SIZES = (("large", "1536 \u00d7 1024 (default)"), ("standard", "1152 \u00d7 768"))  # same " w × h " format as the sheet size buttons
 MERGE_BACKENDS = (("Auto (Blender if found)", False), ("Pure Python", True))
 INSPECTOR_TABS = (("concept", "Concept"), ("body", "Body & Rig"), ("pipeline", "Pipeline"))
-# The preview viewport's tabs; stack order must match (sheet, cut-outs, skeleton editor).
-PREVIEW_TABS = (("skeleton", "Skeleton"), ("sheet", "Character sheet"), ("cutouts", "Cutouts"))
+# The preview viewport's tabs; stack order must match (sheet, cut-outs, skeleton editor, 3D model).
+PREVIEW_TABS = (("skeleton", "Skeleton"), ("sheet", "Character sheet"), ("cutouts", "Cutouts"), ("model", "3D"))
+# The 3D tab's viewport controls: shading looks (model_view.SHADING_MODES) and the mesh switch shown
+# only when a run saved more than one GLB (raw body, merged head+body, standalone head pass).
+MODEL_SHADING = (("lit", "Lit"), ("clay", "Clay"), ("wireframe", "Wireframe"))
+MODEL_VARIANTS = (("raw", "Raw"), ("merged", "Merged"), ("head", "Head"))
 PROPORTION_DEFAULTS = {"height_scale": 1.0, "head_count": 7.5, "head_scale_multiplier": 1.15}
 JOINT_READOUT_HINT = "Hover a handle to see its values; drag to reshape."
 HISTORY_LIMIT = 12  # most recent output runs the filmstrip shows (bounded lazy load)
@@ -129,6 +133,10 @@ class MainWindow(QMainWindow):
         self.live_sheet: Optional[Path] = None
         self.cutout_files: dict[str, Path] = {}
         self.preview_run: Optional[RunGroup] = None  # a filmstrip-selected history run, when clicked
+        # The meshes the 3D tab can switch between for the active run (Raw / Merged / Head) and which
+        # one the viewport currently shows; rebuilt by _set_model_variants on every new selection.
+        self._model_variants: dict[str, Path] = {}
+        self._model_variant_current: Optional[str] = None
         self.history_runs: list[RunGroup] = []
         self._history_cards: list[ClickableCard] = []
         self._sheet_shown = False  # the finished sheet takes over the viewport once per run
@@ -621,6 +629,8 @@ class MainWindow(QMainWindow):
         self.preview_stack.addWidget(self.image_view)  # 0: Character sheet
         self.preview_stack.addWidget(self._cutouts_page())  # 1: Cut-outs, filled in live during the 2D pass
         self.preview_stack.addWidget(self._skeleton_page())  # 2: Skeleton
+        self.model_page = self._model_page()  # 3: the 3D model, a first-class tab beside the others
+        self.preview_stack.addWidget(self.model_page)
         sl.addWidget(self.preview_stack)
         for key, tab in self.tab_buttons.items():
             tab.toggled.connect(lambda on, k=key: on and self._show_preview_tab(k))
@@ -632,22 +642,6 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.hud)
 
         lay.addWidget(self._history_strip())
-
-        self.model_caption = self._caption("3D model  \u00b7  drag to turn, scroll to zoom, double-click to reset")
-        lay.addWidget(self.model_caption)
-        self.model_stage = QFrame()
-        self.model_stage.setObjectName("stage")
-        self.model_stage.setMinimumHeight(220)
-        ml = QVBoxLayout(self.model_stage)
-        ml.setContentsMargins(4, 4, 4, 4)
-        self.model_stack = QStackedWidget()
-        self.model_note = QLabel("The 3D model will spin here once it is generated.")
-        self.model_note.setObjectName("muted")
-        self.model_note.setAlignment(Qt.AlignCenter)
-        self.model_note.setWordWrap(True)
-        self.model_stack.addWidget(self.model_note)
-        ml.addWidget(self.model_stack)
-        lay.addWidget(self.model_stage, 2)
 
         self.result_label = QLabel("")
         self.result_label.setTextFormat(Qt.RichText)
@@ -692,6 +686,151 @@ class MainWindow(QMainWindow):
         path = self.cutout_files.get(view)
         if path is not None and path.is_file():
             self._open_path(path)
+
+    def _model_page(self) -> QWidget:
+        """The 3D tab: a compact control bar (camera reset, turntable, shading, mesh switch) docked
+        above the spinning-model stage. The controls stay out of the viewport itself; "Open 3D model"
+        and "Output folder" remain in the card's footer row."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 4)
+        lay.setSpacing(6)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.model_reset_btn = QPushButton("Reset camera")
+        self.model_reset_btn.setObjectName("seg")
+        self.model_reset_btn.setCursor(Qt.PointingHandCursor)
+        self.model_reset_btn.setToolTip("Return to the default angle (double-clicking the viewport does the same)")
+        self.model_reset_btn.clicked.connect(self._reset_model_camera)
+        bar.addWidget(self.model_reset_btn)
+
+        self.turntable_btn = QPushButton("Turntable")
+        self.turntable_btn.setObjectName("seg")
+        self.turntable_btn.setCheckable(True)
+        self.turntable_btn.setChecked(True)  # the spin is on by default, exactly as it always was
+        self.turntable_btn.setCursor(Qt.PointingHandCursor)
+        self.turntable_btn.setToolTip("Slowly spin the model while this tab is visible")
+        self.turntable_btn.toggled.connect(self._turntable_toggled)
+        bar.addWidget(self.turntable_btn)
+
+        bar.addSpacing(10)
+        shade_label = QLabel("Shading")
+        shade_label.setObjectName("caption")
+        bar.addWidget(shade_label)
+        self.shading_buttons: dict[str, QPushButton] = {}
+        shade_group = QButtonGroup(self)  # exclusive: one look at a time
+        for key, text in MODEL_SHADING:
+            btn = QPushButton(text)
+            btn.setObjectName("seg")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            shade_group.addButton(btn)
+            self.shading_buttons[key] = btn
+            bar.addWidget(btn)
+        self.shading_buttons["lit"].setChecked(True)
+        for key, btn in self.shading_buttons.items():
+            btn.toggled.connect(lambda on, k=key: on and self._set_shading(k))
+
+        # Raw / Merged / Head: hidden until the active run actually saved more than one mesh.
+        self.model_variant_buttons: dict[str, QPushButton] = {}
+        variant_group = QButtonGroup(self)  # exclusive: one mesh shown at a time
+        for key, text in MODEL_VARIANTS:
+            btn = QPushButton(text)
+            btn.setObjectName("seg")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(f"Show the {text.lower()} GLB of this run")
+            btn.setVisible(False)
+            variant_group.addButton(btn)
+            self.model_variant_buttons[key] = btn
+            bar.addWidget(btn)
+        for key, btn in self.model_variant_buttons.items():
+            btn.toggled.connect(lambda on, k=key: on and self._switch_model_variant(k))
+
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        self.model_caption = self._caption("3D model  \u00b7  drag to turn, scroll to zoom, double-click to reset")
+        lay.addWidget(self.model_caption)
+
+        self.model_stage = QFrame()
+        self.model_stage.setObjectName("stage")
+        self.model_stage.setMinimumHeight(220)
+        ml = QVBoxLayout(self.model_stage)
+        ml.setContentsMargins(4, 4, 4, 4)
+        self.model_stack = QStackedWidget()
+        self.model_note = QLabel("The 3D model will spin here once it is generated.")
+        self.model_note.setObjectName("muted")
+        self.model_note.setAlignment(Qt.AlignCenter)
+        self.model_note.setWordWrap(True)
+        self.model_stack.addWidget(self.model_note)
+        ml.addWidget(self.model_stack)
+        lay.addWidget(self.model_stage, 1)
+        return page
+
+    # -- 3D tab controls ----------------------------------------------------------
+    def _reset_model_camera(self) -> None:
+        if self.model_view is not None:
+            self.model_view.reset_camera()
+
+    def _turntable_toggled(self, on: bool) -> None:
+        if self.model_view is not None:
+            self.model_view.set_spinning(on)
+
+    def _set_shading(self, key: str) -> None:
+        if self.model_view is not None:
+            self.model_view.set_shading(key)
+
+    def _ordered_variants(self, found: dict[str, Path]) -> dict[str, Path]:
+        """The variant map in button order (Raw, Merged, Head), keeping only meshes that exist."""
+        return {key: found[key] for key, _ in MODEL_VARIANTS if key in found}
+
+    @staticmethod
+    def _primary_variant(variants: dict[str, Path]) -> Optional[str]:
+        """The variant a fresh load shows: merged first (matching _primary_glb), then raw, then head."""
+        for key in ("merged", "raw", "head"):
+            if key in variants:
+                return key
+        return None
+
+    def _set_model_variants(self, variants: dict[str, Path], current: Optional[str]) -> None:
+        """Point the Raw / Merged / Head switch at one run's meshes; hide it entirely when there is
+        only a single mesh (or none), so the bar never offers a choice that does not exist."""
+        self._model_variants = variants
+        self._model_variant_current = current
+        multi = len(variants) > 1
+        for key, btn in self.model_variant_buttons.items():
+            visible = multi and key in variants
+            btn.setVisible(visible)
+            if visible and key == current:
+                btn.setChecked(True)  # the guard in _switch_model_variant keeps this from reloading
+
+    def _switch_model_variant(self, key: str) -> None:
+        path = self._model_variants.get(key)
+        if path is None or key == self._model_variant_current:
+            return  # re-clicking the shown mesh must not reload it
+        self._model_variant_current = key
+        self._load_model(path)
+
+    def _variants_for_result(self, result: RunResult) -> dict[str, Path]:
+        found = {}
+        if result.glb_files:
+            found["raw"] = result.glb_files[0]
+        if result.merged_glb_files:
+            found["merged"] = result.merged_glb_files[0]
+        if result.head_glb_files:
+            found["head"] = result.head_glb_files[0]
+        return self._ordered_variants(found)
+
+    def _variants_for_group(self, group: RunGroup) -> dict[str, Path]:
+        kinds = {"body_glb": "raw", "merged_glb": "merged", "head_glb": "head"}
+        found = {}
+        for path in group.files:
+            key = kinds.get(classify(path))
+            if key is not None and key not in found and path.is_file():
+                found[key] = path
+        return self._ordered_variants(found)
 
     # -- runs / history filmstrip ------------------------------------------------
     def _history_strip(self) -> QWidget:
@@ -831,11 +970,23 @@ class MainWindow(QMainWindow):
         glb = group.glb
         self.open_sheet.setEnabled(sheet is not None and sheet.is_file())
         self.open_model.setEnabled(glb is not None and glb.is_file())
+        variants = self._variants_for_group(group)
+        current = self._primary_variant(variants)
+        self._set_model_variants(variants, current)
+        if current is not None:
+            glb = variants[current]  # the switch's checked state always matches the mesh that loads
         if glb is not None and glb.is_file():
             self._load_model(glb)
+            if not self.generating:
+                self.tab_buttons["model"].setChecked(True)  # the clicked run's mesh takes the viewport
 
     def _current_glb(self) -> Optional[Path]:
-        """The model the footer buttons act on: the selected history run's, else the last result's."""
+        """The model the footer buttons act on: the variant the 3D tab shows, else the selected
+        history run's, else the last result's."""
+        if self._model_variant_current is not None:
+            path = self._model_variants.get(self._model_variant_current)
+            if path is not None and path.is_file():
+                return path
         if self.preview_run is not None:
             return self.preview_run.glb
         return self._primary_glb(self.last) if self.last is not None else None
@@ -1316,11 +1467,10 @@ class MainWindow(QMainWindow):
 
     def _show_preview_tab(self, key: str) -> None:
         self.preview_tab = key
-        for widget in (self.model_caption, self.model_stage):  # the editor gets the room of the 3D view
-            widget.setVisible(key != "skeleton")
         # The docked HUD owns progress now, so tab switching stays live during a run: the viewport
         # shows whatever the user picks while the sheet / cut-outs keep arriving underneath it.
-        self.preview_stack.setCurrentIndex({"sheet": 0, "cutouts": 1, "skeleton": 2}[key])
+        # Every page (including the 3D model) lives in the stack, so each gets the full viewport.
+        self.preview_stack.setCurrentIndex({"sheet": 0, "cutouts": 1, "skeleton": 2, "model": 3}[key])
 
     def _save_skeleton_to(self, path: Path) -> None:
         path.write_text(json.dumps(self.skeleton.to_dict(), indent=2), encoding="utf-8")
@@ -1793,7 +1943,9 @@ class MainWindow(QMainWindow):
             elif suffix == ".glb":
                 if not path.is_file():
                     continue
+                self._set_model_variants({}, None)  # a dropped file stands alone: no Raw / Merged choice
                 self._load_model(path)  # load failures surface through the existing _model_failed note
+                self.tab_buttons["model"].setChecked(True)  # ...and reveal it on the 3D tab
 
     def _cancel(self) -> None:
         self.cancel.set()
@@ -1836,6 +1988,8 @@ class MainWindow(QMainWindow):
                                   f"<span style='color:{MUTED}'>Seeds used: {seeds}</span>")
         self.open_model.setEnabled(True)
         self.open_sheet.setEnabled(bool(result.image_files))
+        variants = self._variants_for_result(result)
+        self._set_model_variants(variants, self._primary_variant(variants))
         self._load_model(glb)
         if self.strip_toggle.isChecked():  # keep an expanded filmstrip current after every run
             self._scan_history()
@@ -1851,6 +2005,10 @@ class MainWindow(QMainWindow):
             self.model_view.failed.connect(self._model_failed)
             self.model_stack.addWidget(self.model_view)
         self.model_view.set_mesh(mesh)
+        # Re-apply the viewport controls: the widget may be new, and the toggles are the user's choices.
+        self.model_view.set_spinning(self.turntable_btn.isChecked())
+        active = next((key for key, btn in self.shading_buttons.items() if btn.isChecked()), "lit")
+        self.model_view.set_shading(active)
         self.model_stack.setCurrentWidget(self.model_view)
 
     def _model_failed(self, msg: str) -> None:
@@ -1885,6 +2043,8 @@ class MainWindow(QMainWindow):
             self.cancel.set()
         self._llm_recheck.stop()
         self._vram_timer.stop()
+        if self.model_view is not None:
+            self.model_view.set_spinning(False)  # the turntable must not outlive the window
         self.services.stop_all()
         event.accept()
 
