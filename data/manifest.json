@@ -396,7 +396,8 @@
           "value": "fp8_e4m3fn"
         }
       ],
-      "activation_gb": 2.5
+      "activation_gb": 2.5,
+      "large_headroom_gb": 2.0
     },
     "sdxl": {
       "title": "SDXL",

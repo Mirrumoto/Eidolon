@@ -9,6 +9,8 @@ from .manifest import Manifest
 from .paths import assets_path
 
 REQUIRED_NODES = ("10", "21", "22", "23", "25", "19_7", "41")
+# The standalone head workflow has no 2D stage: SaveGLB, a head-crop LoadImage and the 3D sampler.
+HEAD_REQUIRED_NODES = ("10", "41", "19_7")
 # loader input name -> files must come from the manifest
 FILE_KEYS = {"unet_name", "ckpt_name", "clip_name", "vae_name", "control_net_name", "name", "bg_removal_name"}
 WIREFRAME_NAME = re.compile(r"3view_wireframe_(\d+)x(\d+)\.png")
@@ -18,9 +20,9 @@ def is_link(v: Any) -> bool:
     return isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and isinstance(v[1], int)
 
 
-def check_structure(wf: dict[str, Any]) -> list[str]:
+def check_structure(wf: dict[str, Any], required: tuple[str, ...] = REQUIRED_NODES) -> list[str]:
     errors: list[str] = []
-    for nid in REQUIRED_NODES:
+    for nid in required:
         if nid not in wf:
             errors.append(f"missing required node {nid}")
     for nid, node in wf.items():
@@ -122,6 +124,29 @@ def check_node_classes(wf: dict[str, Any], known: set[str]) -> list[str]:
 
 def validate_workflow(wf: dict[str, Any], manifest: Manifest, model_id: str, known_classes: set[str] | None = None) -> list[str]:
     errors = check_structure(wf) + find_cycles(wf) + check_canvas(wf) + check_filenames(wf, manifest, model_id) + check_variant_overrides(manifest, model_id)
+    if known_classes is not None:
+        errors += check_node_classes(wf, known_classes)
+    return errors
+
+
+def check_head_filenames(wf: dict[str, Any], manifest: Manifest) -> list[str]:
+    """The head workflow has no 2D stage; its loader files must come from the manifest's common files."""
+    allowed = {manifest.file(fid).dest.rsplit("/", 1)[-1] for fid in manifest.data["common_files"]}
+    errors: list[str] = []
+    for nid, node in wf.items():
+        for key, value in node.get("inputs", {}).items():
+            if key in FILE_KEYS and isinstance(value, str) and value not in allowed:
+                errors.append(f"node {nid}.{key}={value!r} is not a common file the installer downloads")
+    return errors
+
+
+def validate_head_workflow(wf: dict[str, Any], manifest: Manifest, known_classes: set[str] | None = None) -> list[str]:
+    """Static checks for the standalone high-octree head workflow (hunyuan3d_head.json).
+
+    No canvas or wireframe-hint rules apply: the orchestrator points the three LoadImage nodes at
+    the head crops produced by the full-body pass, and there is no 2D sampler stage.
+    """
+    errors = check_structure(wf, HEAD_REQUIRED_NODES) + find_cycles(wf) + check_head_filenames(wf, manifest)
     if known_classes is not None:
         errors += check_node_classes(wf, known_classes)
     return errors

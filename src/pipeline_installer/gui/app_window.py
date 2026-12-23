@@ -5,14 +5,16 @@ import html
 import json
 import os
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QAction, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
+    QSplitter, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
@@ -23,13 +25,15 @@ from ..manifest import Manifest
 from ..runtime.glb import load_glb
 from ..runtime.llm import LlmClient, LlmError, is_unavailable
 from ..runtime.orchestrator import Cancelled, PipelineError, RunResult, run_pipeline
-from ..runtime.prompts import RESOLUTIONS, CharacterSpec, build_prompts, example_prompts
+from ..runtime.prompts import RESOLUTIONS, CharacterSpec, PoseParams, build_prompts, example_prompts
 from ..runtime.progress import Snapshot
 from ..runtime.services import ServiceManager
+from ..runtime.skeleton import KIBBE, POSE_PRESETS, Skeleton, SkeletonError, frame_params, measurements, write_wireframe
 from ..updates import check_for_updates
 from ..vram import best_resolution, resolution_options
 from .model_dialog import ModelDialog
 from .model_view import ModelView
+from .skeleton_editor import SkeletonEditor
 from .styles import ACCENT, ELEV, ERR, FAINT, MUTED, OK, TEXT, WARN, apply_theme, apply_window_chrome, repolish
 from .widgets import ImageView, make_disclosure
 
@@ -40,6 +44,17 @@ RESOLUTION_TEXT = {
     "large": "More detail, needs more video memory.",
 }
 STATE_COLOR = {"ready": OK, "starting": ACCENT, "failed": ERR, "off": MUTED}
+
+# Taller than 1.05 would run off the 1024 px wireframe canvas, which generate_openpose_3view.py rejects.
+HEIGHT_RANGE = (0.75, 1.05)
+HEAD_RANGE = (4.0, 9.0)
+HEAD_STEPS_PER_UNIT = 2  # the head count slider moves in half heads
+HEAD_PRESETS = (("Compact", 6.5), ("Realistic", 7.5), ("Heroic", 8.5))
+MULTIPLIER_RANGE = (0.85, 1.30)
+WIRE_SIZES = (("large", "1536x1024 (default)"), ("standard", "1152x768"))
+MERGE_BACKENDS = (("Auto (Blender if found)", False), ("Pure Python", True))
+PROPORTION_DEFAULTS = {"height_scale": 1.0, "head_count": 7.5, "head_scale_multiplier": 1.15}
+JOINT_READOUT_HINT = "Hover a handle to see its values; drag to reshape."
 
 
 class FuncWorker(QThread):
@@ -81,7 +96,14 @@ class MainWindow(QMainWindow):
         self.manifest = Manifest.load()
         self.gpu_total_gb = self._gpu_total()
         self.res_options = self._resolution_options()
-        self.resolution_key = best_resolution(self.res_options)
+        stored = self._stored_proportions()
+        saved = stored["resolution"]
+        self.resolution_key = saved if saved in self.res_options and self.res_options[saved].enabled else best_resolution(self.res_options)
+        self.skeleton = stored["skeleton"] or Skeleton.from_params(
+            PoseParams(height_scale=stored["height_scale"], head_count=stored["head_count"]))
+        self.skeleton_view = SkeletonEditor(self.skeleton)
+        self.skeleton_view.symmetry = stored["symmetry"]
+        self.skeleton_view.hovered.connect(self._skeleton_hover)
         self.llm_state = "starting" if self.llm else "off"  # starting | ready | failed
         self.comfy_state = "starting"
         self.chat_queue: list[str] = []
@@ -233,9 +255,19 @@ class MainWindow(QMainWindow):
         w = QFrame()
         w.setObjectName("panel")
         w.setMinimumWidth(380)
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(24, 22, 24, 20)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(24, 22, 24, 20)
+        outer.setSpacing(8)
+        scroll = QScrollArea()  # the proportions section makes the form taller than a small window
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 10, 0)
         lay.setSpacing(8)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
         title = QLabel("Prompts")
         title.setObjectName("heading")
         lay.addWidget(title)
@@ -252,6 +284,7 @@ class MainWindow(QMainWindow):
         self.pos_edit.setMinimumHeight(120)
         lay.addWidget(self.pos_edit, 1)
 
+        prop_section = self._proportions_section()  # built first: toggling a sheet size below refreshes its preview
         lay.addSpacing(6)
         lay.addWidget(self._caption("Sheet size"))
         self.res_group = QButtonGroup(self)
@@ -278,6 +311,9 @@ class MainWindow(QMainWindow):
         lay.addLayout(seg)
         lay.addWidget(self.res_note)
         self.res_buttons[self.resolution_key].setChecked(True)
+        self._refresh_wire_options()
+        lay.addSpacing(6)
+        lay.addWidget(prop_section)
 
         adv = QWidget()
         al = QVBoxLayout(adv)
@@ -308,7 +344,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(make_disclosure("Advanced", adv))
         lay.addWidget(adv)
 
-        lay.addSpacing(6)
+        outer.addSpacing(6)
         self.gen_btn = QPushButton("Generate 3D model")
         self.gen_btn.setObjectName("primary")
         self.gen_btn.setEnabled(False)
@@ -320,7 +356,7 @@ class MainWindow(QMainWindow):
         brow.setSpacing(8)
         brow.addWidget(self.gen_btn, 1)
         brow.addWidget(self.cancel_btn)
-        lay.addLayout(brow)
+        outer.addLayout(brow)
         return w
 
     def _preview_panel(self) -> QWidget:
@@ -328,9 +364,24 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(24, 22, 24, 20)
         lay.setSpacing(12)
-        title = QLabel("Character sheet")
+        title = QLabel("Preview")
         title.setObjectName("heading")
-        lay.addWidget(title)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(title)
+        head.addStretch(1)
+        self.preview_tab = "skeleton"
+        self.tab_buttons: dict[str, QPushButton] = {}
+        tab_group = QButtonGroup(self)
+        for key, text in (("skeleton", "Skeleton"), ("sheet", "Character sheet")):
+            tab = QPushButton(text)
+            tab.setObjectName("seg")
+            tab.setCheckable(True)
+            tab.setCursor(Qt.PointingHandCursor)
+            tab_group.addButton(tab)
+            self.tab_buttons[key] = tab
+            head.addWidget(tab)
+        lay.addLayout(head)
 
         stage = QFrame()
         stage.setObjectName("stage")
@@ -341,14 +392,18 @@ class MainWindow(QMainWindow):
         self.image_view.clicked.connect(lambda: self.last and self.last.image_files and self._open_path(self.last.image_files[0]))
         self.preview_stack.addWidget(self.image_view)
         self.preview_stack.addWidget(self._progress_page())
+        self.preview_stack.addWidget(self._skeleton_page())
         sl.addWidget(self.preview_stack)
+        for key, tab in self.tab_buttons.items():
+            tab.toggled.connect(lambda on, k=key: on and self._show_preview_tab(k))
         lay.addWidget(stage, 3)
 
-        lay.addWidget(self._caption("3D model  \u00b7  drag to turn, scroll to zoom, double-click to reset"))
-        model_stage = QFrame()
-        model_stage.setObjectName("stage")
-        model_stage.setMinimumHeight(220)
-        ml = QVBoxLayout(model_stage)
+        self.model_caption = self._caption("3D model  \u00b7  drag to turn, scroll to zoom, double-click to reset")
+        lay.addWidget(self.model_caption)
+        self.model_stage = QFrame()
+        self.model_stage.setObjectName("stage")
+        self.model_stage.setMinimumHeight(220)
+        ml = QVBoxLayout(self.model_stage)
         ml.setContentsMargins(4, 4, 4, 4)
         self.model_stack = QStackedWidget()
         self.model_note = QLabel("The 3D model will spin here once it is generated.")
@@ -357,7 +412,7 @@ class MainWindow(QMainWindow):
         self.model_note.setWordWrap(True)
         self.model_stack.addWidget(self.model_note)
         ml.addWidget(self.model_stack)
-        lay.addWidget(model_stage, 2)
+        lay.addWidget(self.model_stage, 2)
 
         self.result_label = QLabel("")
         self.result_label.setTextFormat(Qt.RichText)
@@ -375,12 +430,31 @@ class MainWindow(QMainWindow):
         orow.addStretch(1)
         for b in (self.open_folder, self.open_sheet, self.open_model):
             orow.addWidget(b)
-        self.open_model.clicked.connect(lambda: self.last and self._open_path(self.last.glb_files[0]))
+        self.open_model.clicked.connect(lambda: self.last and self._open_path(self._primary_glb(self.last)))
         self.open_sheet.clicked.connect(lambda: self.last and self.last.image_files and self._open_path(self.last.image_files[0]))
         self.open_folder.clicked.connect(lambda: self._open_path(self.cfg.comfy_dir / "output"))
         self.open_folder.setEnabled(True)
         lay.addLayout(orow)
+        self.tab_buttons[self.preview_tab].setChecked(True)
         return w
+
+    def _skeleton_page(self) -> QWidget:
+        """The editor with live numbers under it: the active joint's values and the figure's proportions."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 4)
+        lay.setSpacing(4)
+        lay.addWidget(self.skeleton_view, 1)
+        self.joint_readout = QLabel(JOINT_READOUT_HINT)
+        self.measure_readout = QLabel("")
+        for readout in (self.joint_readout, self.measure_readout):
+            readout.setObjectName("caption")
+            readout.setAlignment(Qt.AlignHCenter)
+            lay.addWidget(readout)
+        self.skeleton_view.values.connect(self._show_joint_values)
+        self.skeleton_view.changed.connect(self._refresh_measurements)
+        self._refresh_measurements()
+        return page
 
     def _progress_page(self) -> QWidget:
         page = QWidget()
@@ -431,6 +505,383 @@ class MainWindow(QMainWindow):
                 lines.append(f"<span style='color:{color}'>{html.escape(RESOLUTION_NAME[key])}: {html.escape(opt.note)}</span>")
         self.res_note.setText("<br>".join(lines))
 
+    # -- proportions & skeleton -----------------------------------------------
+    def _stored_proportions(self) -> dict[str, Any]:
+        """Last-used settings from install.json, clamped; the file is user-editable so nothing is trusted."""
+        raw = self.cfg.proportions if isinstance(self.cfg.proportions, dict) else {}
+
+        def number(key: str, bounds: tuple[float, float]) -> float:
+            try:
+                return max(bounds[0], min(bounds[1], float(raw.get(key, PROPORTION_DEFAULTS[key]))))
+            except (TypeError, ValueError):
+                return PROPORTION_DEFAULTS[key]
+
+        resolution = raw.get("resolution")
+        try:
+            skeleton = Skeleton.from_dict(raw.get("skeleton"))
+        except SkeletonError:
+            skeleton = None
+        return {
+            "height_scale": number("height_scale", HEIGHT_RANGE),
+            "head_count": number("head_count", HEAD_RANGE),
+            "head_scale_multiplier": number("head_scale_multiplier", MULTIPLIER_RANGE),
+            "merge_head": raw.get("merge_head") is True,
+            "force_python_merge": raw.get("force_python_merge") is True,
+            "symmetry": raw.get("symmetry") is not False,
+            "skeleton": skeleton,
+            "resolution": resolution if isinstance(resolution, str) else None,
+        }
+
+    def _proportions_section(self) -> QWidget:
+        stored = self._stored_proportions()
+        self.prop_box = QWidget()
+        lay = QVBoxLayout(self.prop_box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        lay.addWidget(self._caption("Proportions & Skeleton"))
+
+        lay.addWidget(self._caption("Height scale"))
+        self.height_slider = QSlider(Qt.Horizontal)
+        self.height_slider.setRange(round(HEIGHT_RANGE[0] * 100), round(HEIGHT_RANGE[1] * 100))
+        self.height_spin = QDoubleSpinBox()
+        self.height_spin.setRange(*HEIGHT_RANGE)
+        self.height_spin.setDecimals(2)
+        self.height_spin.setSingleStep(0.01)
+        self.height_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.height_spin.setFixedWidth(72)
+        self.height_spin.setToolTip("Figure height on the wireframe. 1.0 fills about 90% of the frame.")
+        self._set_height(stored["height_scale"])
+        self.height_slider.valueChanged.connect(lambda v: self._height_changed(v / 100))
+        self.height_spin.valueChanged.connect(self._height_changed)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(self.height_slider, 1)
+        row.addWidget(self.height_spin)
+        lay.addLayout(row)
+
+        lay.addWidget(self._caption("Head count (heads tall)"))
+        self.head_slider = QSlider(Qt.Horizontal)
+        self.head_slider.setRange(round(HEAD_RANGE[0] * HEAD_STEPS_PER_UNIT), round(HEAD_RANGE[1] * HEAD_STEPS_PER_UNIT))
+        self.head_label = QLabel("")
+        self.head_label.setFixedWidth(72)
+        self.head_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(self.head_slider, 1)
+        row.addWidget(self.head_label)
+        lay.addLayout(row)
+        self.head_preset_buttons: dict[float, QPushButton] = {}
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for name, count in HEAD_PRESETS:
+            btn = QPushButton(f"{name}  {count:g}")
+            btn.setObjectName("seg")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, c=count: self._head_preset(c))
+            self.head_preset_buttons[count] = btn
+            row.addWidget(btn, 1)
+        lay.addLayout(row)
+        self._set_head(stored["head_count"])
+        self.head_slider.valueChanged.connect(self._head_changed)
+
+        lay.addWidget(self._caption("Wireframe resolution"))
+        self.wire_combo = QComboBox()
+        for key, label in WIRE_SIZES:
+            self.wire_combo.addItem(label, key)
+        self.wire_combo.currentIndexChanged.connect(self._wire_combo_changed)  # connected last: it drives the sheet size buttons
+        lay.addWidget(self.wire_combo)
+
+        lay.addWidget(self._caption("Pose preset"))
+        self.pose_preset_buttons: dict[str, QPushButton] = {}
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for key, text in POSE_PRESETS.items():
+            btn = QPushButton(text)
+            btn.setObjectName("seg")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, k=key: self._pose_preset(k))
+            self.pose_preset_buttons[key] = btn
+            row.addWidget(btn, 1)
+        lay.addLayout(row)
+        self._sync_pose_presets()
+
+        lay.addWidget(self._caption("Kibbe type"))
+        self.kibbe_combo = QComboBox()
+        self.kibbe_combo.addItem("None (neutral frame)", "")
+        family = None
+        for key, kibbe in KIBBE.items():
+            if kibbe.family != family:
+                family = kibbe.family
+                self.kibbe_combo.insertSeparator(self.kibbe_combo.count())
+            self.kibbe_combo.addItem(kibbe.label, key)
+            self.kibbe_combo.setItemData(self.kibbe_combo.count() - 1, kibbe.summary, Qt.ToolTipRole)
+        self.kibbe_note = QLabel("")
+        self.kibbe_note.setObjectName("muted")
+        self.kibbe_note.setWordWrap(True)
+        self._sync_frame_combo()
+        self.kibbe_combo.currentIndexChanged.connect(self._kibbe_selected)
+        lay.addWidget(self.kibbe_combo)
+        lay.addWidget(self.kibbe_note)
+
+        self.symmetry_check = QCheckBox("Left / right symmetry")
+        self.symmetry_check.setToolTip("Dragging a left joint mirrors the right one around the centerline, and the other way round.")
+        self.symmetry_check.setChecked(stored["symmetry"])
+        self.symmetry_check.toggled.connect(self._symmetry_toggled)
+        self.reset_pose_btn = QPushButton("Reset to proportional")
+        self.reset_pose_btn.setObjectName("ghost")
+        self.reset_pose_btn.setToolTip("Throw away dragged joints and rebuild the skeleton from the sliders and the chosen preset.")
+        self.reset_pose_btn.clicked.connect(self._reset_pose)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.symmetry_check, 1)
+        row.addWidget(self.reset_pose_btn)
+        lay.addLayout(row)
+
+        self.save_pose_btn = QPushButton("Save skeleton...")
+        self.save_pose_btn.clicked.connect(self._save_skeleton_dialog)
+        self.load_pose_btn = QPushButton("Load skeleton...")
+        self.load_pose_btn.clicked.connect(self._load_skeleton_dialog)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.save_pose_btn, 1)
+        row.addWidget(self.load_pose_btn, 1)
+        lay.addLayout(row)
+        hint = QLabel("Drag the handles on the Skeleton tab. The wireframe is drawn when you press Generate.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        adv = QWidget()
+        al = QVBoxLayout(adv)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(8)
+        self.merge_check = QCheckBox("Merge a high-detail head onto the body")
+        self.merge_check.setToolTip("Runs a second, high-detail head pass and grafts it onto the body mesh. Takes longer.")
+        self.merge_check.setChecked(stored["merge_head"])
+        al.addWidget(self.merge_check)
+        self.mult_caption = self._caption("Head scale multiplier")
+        self.mult_slider = QSlider(Qt.Horizontal)
+        self.mult_slider.setRange(round(MULTIPLIER_RANGE[0] * 100), round(MULTIPLIER_RANGE[1] * 100))
+        self.mult_slider.setValue(round(stored["head_scale_multiplier"] * 100))
+        self.mult_label = QLabel("")
+        self.mult_label.setFixedWidth(72)
+        self.mult_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.mult_slider.valueChanged.connect(self._mult_changed)
+        self._mult_changed()
+        al.addWidget(self.mult_caption)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(self.mult_slider, 1)
+        row.addWidget(self.mult_label)
+        al.addLayout(row)
+        self.backend_caption = self._caption("Merge backend")
+        self.backend_combo = QComboBox()
+        for label, force_python in MERGE_BACKENDS:
+            self.backend_combo.addItem(label, force_python)
+        self.backend_combo.setCurrentIndex(1 if stored["force_python_merge"] else 0)
+        al.addWidget(self.backend_caption)
+        al.addWidget(self.backend_combo)
+        self.merge_check.toggled.connect(self._merge_toggled)
+        self._merge_toggled(self.merge_check.isChecked())
+        lay.addWidget(make_disclosure("Head merge (advanced)", adv))
+        lay.addWidget(adv)
+        return self.prop_box
+
+    def _set_height(self, value: float) -> None:
+        for widget, v in ((self.height_slider, round(value * 100)), (self.height_spin, round(value, 2))):
+            widget.blockSignals(True)
+            widget.setValue(v)
+            widget.blockSignals(False)
+
+    def _height_changed(self, value: float) -> None:
+        self._set_height(value)
+        self._sync_skeleton()
+
+    def _head_count(self) -> float:
+        return self.head_slider.value() / HEAD_STEPS_PER_UNIT
+
+    def _set_head(self, count: float) -> None:
+        self.head_slider.blockSignals(True)
+        self.head_slider.setValue(round(count * HEAD_STEPS_PER_UNIT))
+        self.head_slider.blockSignals(False)
+        self.head_label.setText(f"{self._head_count():g} heads")
+        for preset, btn in self.head_preset_buttons.items():
+            btn.setChecked(preset == self._head_count())
+
+    def _head_changed(self, _value: int = 0) -> None:
+        self._set_head(self._head_count())
+        self._sync_skeleton()
+
+    def _head_preset(self, count: float) -> None:
+        self._set_head(count)
+        self._sync_skeleton()
+
+    def _mult_changed(self, _value: int = 0) -> None:
+        self.mult_label.setText(f"{self.mult_slider.value() / 100:.2f}\u00d7")
+
+    def _merge_toggled(self, on: bool) -> None:
+        for widget in (self.mult_caption, self.mult_slider, self.mult_label, self.backend_caption, self.backend_combo):
+            widget.setEnabled(on)
+
+    def _refresh_wire_options(self) -> None:
+        """Grey out the wireframe sizes this model cannot use, with the same reason as the sheet size buttons."""
+        for i in range(self.wire_combo.count()):
+            opt = self.res_options[self.wire_combo.itemData(i)]
+            self.wire_combo.model().item(i).setEnabled(opt.enabled)
+            self.wire_combo.setItemData(i, opt.note, Qt.ToolTipRole)
+        self._sync_wire_combo()
+
+    def _sync_wire_combo(self) -> None:
+        self.wire_combo.blockSignals(True)
+        self.wire_combo.setCurrentIndex(self.wire_combo.findData(self.resolution_key))
+        self.wire_combo.blockSignals(False)
+
+    def _wire_combo_changed(self, index: int) -> None:
+        """The wireframe has the size of the sheet it guides, so this is the sheet size choice."""
+        key = self.wire_combo.itemData(index)
+        if key in self.res_buttons and self.res_options[key].enabled:
+            self.res_buttons[key].setChecked(True)
+        else:
+            self._sync_wire_combo()
+
+    def _pose_params(self) -> PoseParams:
+        """The skeleton's body parameters with height and head count taken from the controls."""
+        return replace(self.skeleton.params, height_scale=round(self.height_spin.value(), 2), head_count=self._head_count())
+
+    def _load_pose(self, params: PoseParams) -> None:
+        """Adopt the assistant's body parameters (they replace a chosen Kibbe type); dragged joints keep their offset."""
+        self._set_height(max(HEIGHT_RANGE[0], min(HEIGHT_RANGE[1], params.height_scale)))
+        self._set_head(params.head_count)
+        self.skeleton.retarget(replace(params, height_scale=round(self.height_spin.value(), 2), head_count=self._head_count()), frame="")
+        self._sync_frame_combo()
+        self._refresh_skeleton_view()
+
+    def _sync_skeleton(self) -> None:
+        self.skeleton.retarget(self._pose_params())
+        self._refresh_skeleton_view()
+
+    def _refresh_skeleton_view(self) -> None:
+        self.skeleton_view.update()
+        self._refresh_measurements()
+
+    def _refresh_measurements(self) -> None:
+        m = measurements(self.skeleton)
+        self.measure_readout.setText(
+            f"{self.skeleton.params.head_count:g} heads tall  \u00b7  figure {m['height']:.0%} of the frame  \u00b7  "
+            f"shoulders {m['shoulders']:.0%}  \u00b7  hips {m['hips']:.0%}  \u00b7  shoulder:hip {m['shoulder_hip_ratio']:.2f}  \u00b7  "
+            f"legs {m['legs']:.0%}  \u00b7  arms {m['arms']:.0%}")
+
+    def _show_joint_values(self, text: str) -> None:
+        self.joint_readout.setText(text or JOINT_READOUT_HINT)
+
+    def _set_skeleton(self, skeleton: Skeleton) -> None:
+        self.skeleton = skeleton
+        self.skeleton_view.set_skeleton(skeleton)
+        self._sync_pose_presets()
+        self._sync_frame_combo()
+        self._refresh_measurements()
+
+    def _sync_pose_presets(self) -> None:
+        for key, btn in self.pose_preset_buttons.items():
+            btn.setChecked(key == self.skeleton.preset)
+
+    def _sync_frame_combo(self) -> None:
+        self.kibbe_combo.blockSignals(True)
+        self.kibbe_combo.setCurrentIndex(max(0, self.kibbe_combo.findData(self.skeleton.frame)))
+        self.kibbe_combo.blockSignals(False)
+        kibbe = KIBBE.get(self.skeleton.frame)
+        self.kibbe_note.setText(f"{kibbe.family} family: {kibbe.summary}" if kibbe else "")
+        self.kibbe_note.setVisible(kibbe is not None)
+
+    def _kibbe_selected(self, index: int) -> None:
+        """Load the chosen type's proportions into the sliders and rebuild the skeleton in the editor."""
+        key = self.kibbe_combo.itemData(index)
+        if key is None:  # a separator
+            return
+        params = frame_params(key, self._pose_params())
+        self._set_height(max(HEIGHT_RANGE[0], min(HEIGHT_RANGE[1], params.height_scale)))
+        self._set_head(params.head_count)
+        self.skeleton.reset(replace(params, height_scale=round(self.height_spin.value(), 2), head_count=self._head_count()), frame=key)
+        self._sync_frame_combo()
+        self._refresh_skeleton_view()
+
+    def _pose_preset(self, key: str) -> None:
+        self.skeleton.reset(self._pose_params(), key)
+        self._sync_pose_presets()
+        self._refresh_skeleton_view()
+
+    def _reset_pose(self) -> None:
+        self.skeleton.reset(self._pose_params())
+        self._refresh_skeleton_view()
+
+    def _symmetry_toggled(self, on: bool) -> None:
+        self.skeleton_view.symmetry = on
+
+    def _skeleton_hover(self, text: str) -> None:
+        if text:
+            self.statusBar().showMessage(text)
+        else:
+            self.statusBar().clearMessage()
+
+    def _show_preview_tab(self, key: str) -> None:
+        self.preview_tab = key
+        for widget in (self.model_caption, self.model_stage):  # the editor gets the room of the 3D view
+            widget.setVisible(key != "skeleton")
+        if not self.generating:  # the progress page owns the stage during a run
+            self.preview_stack.setCurrentIndex(2 if key == "skeleton" else 0)
+
+    def _save_skeleton_to(self, path: Path) -> None:
+        path.write_text(json.dumps(self.skeleton.to_dict(), indent=2), encoding="utf-8")
+
+    def _load_skeleton_from(self, path: Path) -> None:
+        """Replace the skeleton with a saved one; the sliders follow its proportions."""
+        try:
+            skeleton = Skeleton.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:  # JSONDecodeError and SkeletonError are both ValueErrors
+            QMessageBox.warning(self, APP_TITLE, f"Could not load the skeleton from {path.name}.\n\n{exc}")
+            return
+        self._set_height(max(HEIGHT_RANGE[0], min(HEIGHT_RANGE[1], skeleton.params.height_scale)))
+        self._set_head(skeleton.params.head_count)
+        self._set_skeleton(skeleton)
+
+    def _save_skeleton_dialog(self) -> None:
+        name, _ = QFileDialog.getSaveFileName(self, "Save skeleton", "skeleton.json", "Skeleton (*.json)")
+        if name:
+            try:
+                self._save_skeleton_to(Path(name))
+            except OSError as exc:
+                QMessageBox.warning(self, APP_TITLE, f"Could not save the skeleton.\n\n{exc}")
+
+    def _load_skeleton_dialog(self) -> None:
+        name, _ = QFileDialog.getOpenFileName(self, "Load skeleton", "", "Skeleton (*.json)")
+        if name:
+            self._load_skeleton_from(Path(name))
+
+    def _proportions_state(self) -> dict[str, Any]:
+        return {
+            "height_scale": round(self.height_spin.value(), 2),
+            "head_count": self._head_count(),
+            "resolution": self.resolution_key,
+            "head_scale_multiplier": self.mult_slider.value() / 100,
+            "merge_head": self.merge_check.isChecked(),
+            "force_python_merge": bool(self.backend_combo.currentData()),
+            "symmetry": self.symmetry_check.isChecked(),
+            "skeleton": self.skeleton.to_dict(),
+        }
+
+    def _save_proportions(self) -> None:
+        self.cfg.proportions = self._proportions_state()
+        try:
+            self.cfg.save()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not remember the proportion settings: {exc}", 8000)
+
+    @staticmethod
+    def _primary_glb(result: RunResult) -> Path:
+        return (result.merged_glb_files or result.glb_files)[0]
+
     # -- helpers --------------------------------------------------------------
     def _run_async(self, fn: Callable[[], Any], ok: Callable[[Any], None], err: Callable[[str], None]) -> None:
         worker = FuncWorker(fn)
@@ -467,6 +918,9 @@ class MainWindow(QMainWindow):
             if f"{old_w}x{old_h} frame" in text:
                 edit.setPlainText(text.replace(f"{old_w}x{old_h} frame", f"{new_w}x{new_h} frame"))
         self._refresh_res_note()
+        self._sync_wire_combo()
+        self.skeleton_view.export_size = self.canvas
+        self.skeleton_view.values.emit("")
 
     # -- image models ---------------------------------------------------------
     def _open_models(self) -> None:
@@ -492,6 +946,7 @@ class MainWindow(QMainWindow):
         key = self.resolution_key if self.res_options[self.resolution_key].enabled else best_resolution(self.res_options)
         self.res_buttons[key].setChecked(True)
         self._refresh_res_note()
+        self._refresh_wire_options()
         self.neg_note.setVisible(self.cfg.image_model == "zimage")
         self.model_btn.setText(self._model_button_text())
         self.statusBar().showMessage(f"Switched to {self._model_label()}.", 8000)
@@ -587,12 +1042,15 @@ class MainWindow(QMainWindow):
         self.chat_busy = False
         self._inflight = None
         self.spec = spec
+        self._load_pose(spec.pose_params)
         pos, neg = build_prompts(spec, self.cfg.prompt_style, self.canvas)
         self.pos_edit.setPlainText(pos)
         self.neg_edit.setPlainText(neg)
         self._chat_add("Assistant",
                        f"<i>{spec.description}</i><br>Build: {spec.build}<br>Outfit: {spec.outfit}"
                        + (f"<br>Hair: {spec.hair_color}" if spec.hair_color else "")
+                       + f"<br>Body guide: {spec.pose_params.head_count:g} heads tall, "
+                         f"shoulders x{spec.pose_params.shoulder_width:g}, hips x{spec.pose_params.hip_width:g}"
                        + "<br><br>The prompts are updated. Press <b>Generate 3D model</b> when ready, or ask for changes.")
         self._refresh_llm_status()
         self._pump_chat()
@@ -633,6 +1091,15 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_TITLE, "The seed must be a whole number, or left empty for random.")
             return
         workflow = json.loads(self.cfg.workflow_path.read_text(encoding="utf-8"))
+        size = self.canvas
+        in_dir = self.cfg.comfy_dir / "input"
+        skeleton = self.skeleton.copy()
+        try:  # CPU only: the edited skeleton becomes the ControlNet strip before anything is queued
+            wireframe = write_wireframe(skeleton, size, in_dir)
+        except OSError as exc:
+            QMessageBox.warning(self, APP_TITLE, f"Could not write the wireframe image.\n\n{exc}")
+            return
+        self._save_proportions()
         self.cancel.clear()
         self.generating = True
         self.gen_btn.setEnabled(False)
@@ -648,12 +1115,19 @@ class MainWindow(QMainWindow):
             b.setEnabled(False)
         for rb in self.res_buttons.values():
             rb.setEnabled(False)
-        size = self.canvas
+        self.prop_box.setEnabled(False)
+        merge = self.merge_check.isChecked()
+        multiplier = self.mult_slider.value() / 100
+        force_python = bool(self.backend_combo.currentData())
 
         def job() -> RunResult:
             return run_pipeline(
                 self.cfg.comfy_url, workflow, pos, neg, self.cfg.comfy_dir / "output", seed, self.cancel,
                 lambda snap: self.progress_signal.emit(snap), resolution=size,
+                pose_params=skeleton.params, wireframe_files=wireframe, input_dir=in_dir,
+                run_head_pass=merge, merge_head=merge, force_python_merge=force_python,
+                head_scale_multiplier=multiplier,
+                blender_path=Path(self.cfg.blender_path) if self.cfg.blender_path else None,
             )
 
         self._run_async(job, self._gen_ok, self._gen_err)
@@ -685,8 +1159,9 @@ class MainWindow(QMainWindow):
         self.generating = False
         for key, rb in self.res_buttons.items():
             rb.setEnabled(self.res_options[key].enabled)
+        self.prop_box.setEnabled(True)
         self.bar.setRange(0, 1000)
-        self.preview_stack.setCurrentIndex(0)
+        self._show_preview_tab(self.preview_tab)
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(True)
         self.gen_btn.setEnabled(self.ready)
@@ -697,12 +1172,15 @@ class MainWindow(QMainWindow):
         self._gen_done()
         if result.image_files:
             self.image_view.set_image(QPixmap(str(result.image_files[0])))
+            self.tab_buttons["sheet"].setChecked(True)
         seeds = ", ".join(f"{v}" for v in result.seeds.values())
-        self.result_label.setText(f"<span style='color:{OK}'><b>Done.</b></span> Saved to {html.escape(str(result.glb_files[0]))}<br>"
+        glb = self._primary_glb(result)
+        merged = f" (head merged with the {html.escape(result.merge_backend)} backend)" if result.merged_glb_files else ""
+        self.result_label.setText(f"<span style='color:{OK}'><b>Done.</b></span> Saved to {html.escape(str(glb))}{merged}<br>"
                                   f"<span style='color:{MUTED}'>Seeds used: {seeds}</span>")
         self.open_model.setEnabled(True)
         self.open_sheet.setEnabled(bool(result.image_files))
-        self._load_model(result.glb_files[0])
+        self._load_model(glb)
 
     def _load_model(self, path: Path) -> None:
         self.model_note.setText("Loading 3D preview...")

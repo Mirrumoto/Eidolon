@@ -6,7 +6,13 @@ a = Analysis(
     ["launcher.py"],
     pathex=["src"],
     binaries=[],
-    datas=[("data/manifest.json", "data"), ("data/base.lock.txt", "data"), ("assets", "assets")],
+    datas=[
+        ("data/manifest.json", "data"),
+        ("data/base.lock.txt", "data"),
+        ("assets", "assets"),
+        # headless Blender backend for the Phase 4 head/body merge (runtime data inside a package)
+        ("src/pipeline_installer/runtime/scripts", "pipeline_installer/runtime/scripts"),
+    ],
     hiddenimports=[],
     excludes=[
         "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtQml", "PySide6.QtQuick",

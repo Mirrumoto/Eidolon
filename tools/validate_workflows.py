@@ -15,9 +15,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from pipeline_installer.manifest import Manifest  # noqa: E402
-from pipeline_installer.validate import scan_known_node_classes, validate_workflow  # noqa: E402
+from pipeline_installer.validate import scan_known_node_classes, validate_head_workflow, validate_workflow  # noqa: E402
 
 MODELS = {"chroma": "chroma.json", "zimage": "zimage.json", "sdxl": "sdxl.json"}
+HEAD_WORKFLOW = "hunyuan3d_head.json"
 
 
 def main() -> int:
@@ -39,8 +40,15 @@ def main() -> int:
             print("   ", e)
         failed |= bool(errors)
 
+    head_wf = json.loads((ROOT / "assets" / "workflows" / HEAD_WORKFLOW).read_text(encoding="utf-8"))
+    errors = validate_head_workflow(head_wf, manifest, known)
+    print(f"{HEAD_WORKFLOW}: {'OK' if not errors else 'FAILED'}")
+    for e in errors:
+        print("   ", e)
+    failed |= bool(errors)
+
     if args.comfy_dir and args.comfy_python:
-        files = [str(ROOT / "assets" / "workflows" / f) for f in MODELS.values()]
+        files = [str(ROOT / "assets" / "workflows" / f) for f in [*MODELS.values(), HEAD_WORKFLOW]]
         out = subprocess.run(
             [str(args.comfy_python), str(ROOT / "tools" / "comfy_inner_check.py"), str(args.comfy_dir), str(custom), *files],
             capture_output=True, text=True,

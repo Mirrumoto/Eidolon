@@ -100,16 +100,30 @@ def llm_gb(manifest: Manifest, size: str, content: str) -> float:
 
 
 def resolution_options(manifest: Manifest, model_id: str, variant_key: str, total_gb: float) -> dict[str, Availability]:
-    """Which sheet sizes this model and card can use. A size is off when it cannot fit even on an idle card."""
+    """Which sheet sizes this model and card can use.
+
+    The estimate is built from file sizes, not measured, and ComfyUI streams weights from system memory
+    when a stage does not fit, so the large size is only switched off when the estimate is over the
+    card by more than the model's ``large_headroom_gb`` (default 0). Inside that headroom it stays
+    selectable with a warning. The standard size is never switched off: it is the fallback.
+    """
     model = manifest.image_models[model_id]
+    headroom = float(model.get("large_headroom_gb", 0.0))
     low = needs_low_vram(total_gb, manifest, model_id)
     options: dict[str, Availability] = {}
     for key, canvas in RESOLUTIONS.items():
         peak = image_peak(manifest, model_id, variant_key, low, canvas).peak_gb
         if key == "large" and model.get("large_supported") is False:
             options[key] = Availability(False, model.get("large_note", "Not recommended for this model."))
-        elif key == "large" and peak > total_gb:
+        elif key == "large" and peak > total_gb + headroom:
             options[key] = Availability(False, f"Needs about {peak:.0f} GB of video memory; your card has {total_gb:.0f} GB.")
+        elif key == "large" and peak > total_gb:
+            options[key] = Availability(
+                True,
+                f"Needs about {peak:.0f} GB, a little over your card's {total_gb:.0f} GB. It still runs, but ComfyUI streams part of the model "
+                "from system memory, which is slower. Close other programs first.",
+                warn=True, spill=True,
+            )
         elif peak > total_gb - 2:  # the standard size is never switched off: it is the fallback
             options[key] = Availability(True, f"Needs about {peak:.0f} GB, close to your card's {total_gb:.0f} GB. Close other programs first.", warn=True)
         else:
@@ -134,7 +148,10 @@ def estimate_cards(sel: Selection, report: HardwareReport, manifest: Manifest) -
         return []
 
     variant_key = sel.variant_key(manifest)
-    best = best_resolution(resolution_options(manifest, sel.image_model, variant_key, image_gpu.total_gb))
+    options = resolution_options(manifest, sel.image_model, variant_key, image_gpu.total_gb)
+    best = best_resolution(options)
+    if options[best].spill:  # the installer budgets for a size that fits; the spill size stays a user choice
+        best = "standard"
     peak_info = image_peak(
         manifest, sel.image_model, variant_key, needs_low_vram_overrides(image_gpu, manifest, sel.image_model), RESOLUTIONS[best]
     )

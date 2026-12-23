@@ -444,9 +444,9 @@
   },
   "42": {
     "inputs": {
-      "strength": 0.8,
+      "strength": 0.7,
       "start_percent": 0.0,
-      "end_percent": 0.7,
+      "end_percent": 0.8,
       "model": [
         "21",
         0
