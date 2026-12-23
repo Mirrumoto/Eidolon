@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 from ..paths import assets_path
 from .headcrop import HeadCropError, crop_heads, find_sheet_image
 from .merge_head_body import MergeError, merge_body_and_head
+from .outputs import new_files_since
 from .progress import ProgressTracker, Snapshot, fmt_duration, parse_message
 from .prompts import DEFAULT_CANVAS, PoseParams
 from .websocket import WebSocket, WebSocketError
@@ -33,6 +34,7 @@ HEAD_PASS_MIN_TIMEOUT_SECS = 3600  # the head pass meshes a 512+ octree on the C
 RELEASE_TIMEOUT_SECS = 60  # how long to wait for ComfyUI to apply /free between passes
 RELEASE_SETTLE_SAMPLES = 3  # consecutive 1 s VRAM readings that must agree before the release counts as done
 RELEASE_SETTLE_GB = 0.25
+FILE_MTIME_SLACK_SECS = 2.0  # clock-granularity slack when telling a run's own files from older leftovers
 HEARTBEAT_TIMEOUT_SECS = 10  # a CPU-bound node (meshing) can starve ComfyUI's web thread for several seconds
 HEARTBEAT_MAX_FAILURES = 5
 GIB = 1024**3
@@ -85,13 +87,33 @@ def free_memory(base_url: str) -> None:
         print(f"Warning: ComfyUI /free failed ({exc}); VRAM may stay allocated until ComfyUI exits.", file=sys.stderr)
 
 
-def _vram_in_use_gb(base_url: str) -> Optional[float]:
-    """VRAM in use on ComfyUI's device (everything on the card, assistant included), None when unreadable."""
+def vram_stats(base_url: str) -> Optional[tuple[Optional[float], Optional[float]]]:
+    """(VRAM in use GB, total VRAM GB or None), read from ComfyUI's /system_stats.
+
+    None when the server is unreachable or reports no device; either number is None when /system_stats
+    does not carry it. This is the same plain HTTP read the heartbeat uses — no nvidia-smi, no CUDA:
+    it works on whatever backend ComfyUI runs on (ROCm included).
+    """
     try:
         device = _http_json(f"{base_url}/system_stats", timeout=HEARTBEAT_TIMEOUT_SECS)["devices"][0]
-        return (float(device["vram_total"]) - float(device["vram_free"])) / GIB
     except Exception:
         return None
+
+    def gb(key: str) -> Optional[float]:
+        try:
+            return float(device[key]) / GIB
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    total, free = gb("vram_total"), gb("vram_free")
+    used = total - free if total is not None and free is not None else None
+    return used, total
+
+
+def _vram_in_use_gb(base_url: str) -> Optional[float]:
+    """VRAM in use on ComfyUI's device (everything on the card, assistant included), None when unreadable."""
+    used, _total = vram_stats(base_url) or (None, None)
+    return used
 
 
 def release_memory(base_url: str, timeout_secs: int = RELEASE_TIMEOUT_SECS) -> Optional[float]:
@@ -329,11 +351,29 @@ def _queue_and_wait(
     cancel: Optional[threading.Event],
     on_progress: Optional[Callable[[Snapshot], None]],
     timeout_secs: int,
+    on_files: Optional[Callable[[list[Path]], None]] = None,
 ) -> tuple[str, dict]:
-    """Queue one already-patched workflow and wait for it; returns (prompt_id, outputs)."""
+    """Queue one already-patched workflow and wait for it; returns (prompt_id, outputs).
+
+    ``on_files``, when given, is called with each batch of output files this run writes to
+    ``output_dir`` while it runs (matched by mtime against the run's own start time, so previous
+    runs' leftovers are never reported). It is also called once more with anything written between
+    the last poll and completion, before returning.
+    """
     report = on_progress or (lambda _s: None)
     ws = _open_progress_socket(base_url)  # connect first so no early message is missed
     try:
+        wall_start = time.time() - FILE_MTIME_SLACK_SECS
+        reported: set[Path] = set()
+
+        def report_new_files() -> None:
+            if on_files is None:
+                return
+            fresh = [p for p in new_files_since(output_dir, wall_start) if p not in reported]
+            if fresh:
+                reported.update(fresh)
+                on_files(fresh)
+
         try:
             resp = _http_json(f"{base_url}/prompt", {"prompt": patched, "client_id": CLIENT_ID})
         except urllib.error.HTTPError as exc:
@@ -369,6 +409,7 @@ def _queue_and_wait(
 
             if now - last_history >= 2.0:
                 last_history = now
+                report_new_files()  # show the sheet / cut-outs as soon as this run saves them
                 history = _http_json(f"{base_url}/history/{prompt_id}", timeout=30)
                 if prompt_id in history:
                     entry = history[prompt_id]
@@ -378,6 +419,7 @@ def _queue_and_wait(
                     if entry.get("status", {}).get("completed", True):
                         tracker.handle({"type": "execution_success", "data": {"prompt_id": prompt_id}})
                         report(tracker.snapshot())
+                        report_new_files()  # anything saved between the last poll and completion
                         return prompt_id, entry.get("outputs", {})
 
             if now - last_alive >= 6.0:  # heartbeat: tell a slow job apart from a crashed server
@@ -409,6 +451,7 @@ def _run_head_pass(
     seed: Optional[int] = None,
     octree_resolution: Optional[int] = None,
     workflow_path: Optional[Path] = None,
+    on_files: Optional[Callable[[list[Path]], None]] = None,
 ) -> None:
     """Pass 2: rebuild the head at high octree resolution from the pass-1 head crops.
 
@@ -433,7 +476,8 @@ def _run_head_pass(
     release_memory(base_url)
 
     patched, head_seeds = patch_head_workflow(head_workflow, staged, seed=seed, octree_resolution=octree_resolution)
-    prompt_id, outputs = _queue_and_wait(base_url, patched, output_dir, cancel, on_progress, timeout_secs)
+    prompt_id, outputs = _queue_and_wait(base_url, patched, output_dir, cancel, on_progress, timeout_secs,
+                                         on_files=on_files)
     glbs, _images = _collect_files(outputs, output_dir)
     if not glbs:
         raise PipelineError("The head pass finished but did not produce a 3D model file.")
@@ -503,6 +547,7 @@ def run_pipeline(
     head_scale_multiplier: float = 1.0,
     wireframe_files: Optional[tuple[Path, Path]] = None,
     head_timeout_secs: Optional[int] = None,
+    on_files: Optional[Callable[[list[Path]], None]] = None,
 ) -> RunResult:
     """Queue one generation and wait for it.
 
@@ -535,6 +580,10 @@ def run_pipeline(
     models and free VRAM (POST /free) in a ``finally`` block, so the GPU does not stay occupied
     between runs. Stopping the ComfyUI process remains the only guaranteed way to return every
     byte of VRAM to the driver; see Run-EidolonTest.ps1's -StopComfyUI switch.
+
+    ``on_files``, when given, is called with each batch of files this run saves into ``output_dir``
+    while it runs (matched by mtime against the run's own start time, so earlier runs' leftovers are
+    never reported), letting a UI show the sheet and cut-outs during the 3D stages.
     """
     if not comfy_alive(base_url):
         raise PipelineError("ComfyUI is not running. Start it from the app or the Start ComfyUI shortcut.")
@@ -554,7 +603,8 @@ def run_pipeline(
             workflow["41"]["inputs"]["image"] = strip.name
 
         patched, seeds = patch_workflow(workflow, positive, negative, seed)
-        prompt_id, outputs = _queue_and_wait(base_url, patched, output_dir, cancel, on_progress, timeout_secs)
+        prompt_id, outputs = _queue_and_wait(base_url, patched, output_dir, cancel, on_progress, timeout_secs,
+                                             on_files=on_files)
 
         glbs, images = _collect_files(outputs, output_dir)
         if not glbs:
@@ -575,6 +625,7 @@ def run_pipeline(
                 base_url, result, output_dir, in_dir, cancel, on_progress,
                 head_timeout_secs if head_timeout_secs is not None else max(timeout_secs, HEAD_PASS_MIN_TIMEOUT_SECS),
                 seed=seed, octree_resolution=head_octree_resolution, workflow_path=head_workflow_path,
+                on_files=on_files,
             )
         if merge_head:
             if not result.head_glb_files:

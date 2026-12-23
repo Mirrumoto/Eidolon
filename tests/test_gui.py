@@ -6,8 +6,10 @@ import time
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import pytest  # noqa: E402
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PIL import Image  # noqa: E402
+from PySide6.QtCore import QPointF, QMimeData, QUrl, Qt  # noqa: E402
+from PySide6.QtGui import QPixmap  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFrame, QMessageBox  # noqa: E402
 
 from pipeline_installer.config import GpuChoice, InstallConfig, LlmConfig  # noqa: E402
 from pipeline_installer.gui import app_window  # noqa: E402
@@ -237,6 +239,85 @@ def test_app_progress_panel_shows_stage_and_checklist(app, tmp_path, no_services
     assert win.bar.maximum() == 1000 and 0 < win.bar.value() < 1000
     win.close()
 
+
+# -- live studio canvas: docked HUD, progressive preview, runs filmstrip --------------------------
+def _png(path, color="white", size=(64, 64)):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, color).save(path)
+    return path
+
+
+def test_hud_is_hidden_between_runs_and_its_checklist_collapses(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    assert win.hud.isHidden()  # between runs the viewport owns the card; only a run shows the HUD
+    win.hud.setVisible(True)
+    assert win.checklist_body.isHidden()  # the checklist starts collapsed so the HUD stays slim
+    win.hud_toggle.setChecked(True)
+    assert not win.checklist_body.isHidden() and win.hud_toggle.text().startswith("\u25be")
+    win.hud_toggle.setChecked(False)
+    assert win.checklist_body.isHidden() and win.hud_toggle.text().startswith("\u25b8")
+    win.close()
+
+
+def test_docked_hud_updates_progress_without_blanking_the_preview(app, tmp_path, no_services):
+    from pipeline_installer.runtime.progress import ProgressTracker
+
+    wf = json.loads(assets_path("workflows", "chroma.json").read_text(encoding="utf-8"))
+    tracker = ProgressTracker(wf, "p")
+    tracker.handle({"type": "progress_state", "data": {"prompt_id": "p", "nodes": {"25": {"state": "running", "value": 12, "max": 35}}}})
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    _png(tmp_path / "ComfyUI_00011_.png")
+    win.image_view.set_image(QPixmap(str(tmp_path / "ComfyUI_00011_.png")))
+    win.hud.setVisible(True)
+    win._on_progress(tracker.snapshot())
+    assert win.image_view.has_image()  # the old full-viewport blackout is gone: the canvas keeps its image
+    assert win.stage_counter.text().endswith("of 12") and win.stage_label.text().startswith("Stage ")
+    assert win.checklist.text().count("<br>") == 11 and win.checklist_body.isHidden()  # filled, still collapsed
+    win.close()
+
+
+def test_run_files_show_the_sheet_and_cutouts_live(app, tmp_path, no_services):
+    out = tmp_path / "ComfyUI" / "output"
+    paths = {
+        "sheet": _png(out / "ComfyUI_00011_.png"),
+        "front": _png(out / "ComfyUI_front_00011_.png", "red"),
+        "left": _png(out / "ComfyUI_left_00011_.png", "green"),
+        "back": _png(out / "ComfyUI_back_00011_.png", "blue"),
+    }
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    win.generating = True  # mid-run: the job saves files while the stages keep going
+    win._on_run_files([paths["front"], paths["sheet"]])
+    assert win.image_view.has_image() and win.cutout_views["front"].has_image()
+    assert win.tab_buttons["sheet"].isChecked()  # the finished sheet takes over the viewport once per run
+    win._on_run_files([paths["left"], paths["back"]])
+    assert win.live_sheet == paths["sheet"] and set(win.cutout_files) == {"front", "left", "back"}
+    assert all(win.cutout_views[view].has_image() for view in ("front", "left", "back"))
+    win.close()
+
+
+def test_history_strip_scans_off_thread_and_previews_a_past_run(app, tmp_path, no_services):
+    out = tmp_path / "ComfyUI" / "output"
+    _png(out / "ComfyUI_00011_.png")
+    _png(out / "ComfyUI_front_00011_.png", "red")
+    glb = out / "3d" / "ComfyUI_00011_.glb"
+    glb.parent.mkdir(parents=True, exist_ok=True)
+    glb.write_bytes(b"glTF")  # never parsed here: only opened or shown in the 3D stage
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    assert win.strip_body.isHidden()  # the filmstrip is compact by default
+    win._scan_history()  # the scan runs on a worker thread; results arrive via _history_scanned
+    assert wait_for(app, lambda: len(win.history_runs) == 1), "the output folder was not scanned"
+    assert win.strip_count.text() == "1 recent" and len(win._history_cards) == 1
+    group = win.history_runs[0]
+    assert group.counter == 11 and group.badges == ["2D", "3D"]
+    win._preview_history_run(group)
+    assert win.preview_run is group and win.image_view.has_image()
+    assert win.cutout_views["front"].has_image()
+    assert win.open_sheet.isEnabled() and win.open_model.isEnabled()  # the sheet and the GLB are reachable
+    win.close()
 
 
 # -- assistant start-up: queue instead of failing -------------------------------------------------
@@ -993,4 +1074,129 @@ def test_models_cannot_be_switched_while_generating(app, tmp_path, no_services, 
     win.generating = True
     win._open_models()
     assert shown and not opened
+    win.close()
+
+
+# -- Pass 5: header telemetry, slider resets, viewport drops -------------------------------------------------
+def test_vram_pill_polls_off_thread_degrades_and_stops_on_close(app, tmp_path, no_services, monkeypatch):
+    seen = []
+
+    def fake_stats(url):
+        seen.append(url)
+        return (3.2, 20.0)
+
+    monkeypatch.setattr(app_window, "vram_stats", fake_stats)
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    # Fixed-size pill: live updates can never shove svc_label / model_btn / ••• sideways.
+    assert 0 < win.vram_pill.minimumWidth() == win.vram_pill.maximumWidth()
+    assert win.svc_label.minimumWidth() == 310  # the Pass 3.5 reserved width is preserved
+
+    win._vram_timer.stop()  # manual control: no background ticks during these assertions
+    win._poll_vram()  # the read runs on a worker thread; results arrive via _vram_polled
+    assert wait_for(app, lambda: win.vram_pill._used == 3.2 and win.vram_pill._total == 20.0)
+    assert seen == [win.cfg.comfy_url]  # the configured ComfyUI endpoint is read, nothing else
+    assert "3.2 GB of 20 GB" in win.vram_pill.toolTip()
+
+    # Degraded state: unreadable stats fall back to a subtle "VRAM: —" without throwing or logging noise.
+    monkeypatch.setattr(app_window, "vram_stats", lambda url: None)
+    win._poll_vram()
+    assert wait_for(app, lambda: win.vram_pill._used is None and win.vram_pill._total is None)
+    assert "could not be read" in win.vram_pill.toolTip()
+
+    # The heartbeat runs while the window is open and stops cleanly on close.
+    win._vram_timer.start()
+    assert win._vram_timer.isActive()
+    win.close()
+    assert not win._vram_timer.isActive()
+
+
+def test_header_fits_at_1280_pixels_with_glyph_and_pill(app, tmp_path, no_services):
+    from pipeline_installer.gui.widgets import BrandGlyph, VramPill
+
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    header = win.findChild(QFrame, "header")
+    assert header is not None
+    assert len(header.findChildren(BrandGlyph)) == 1 and len(header.findChildren(VramPill)) == 1
+    win.resize(1280, 840)
+    app.processEvents()
+    assert header.sizeHint().width() <= 1280  # no clipping or wrapping at a common laptop width
+    win.close()
+
+
+def test_slider_double_click_resets_to_documented_defaults(app, tmp_path, no_services):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    assert wait_for(app, lambda: win.ready)
+    win.show()  # QTest only delivers mouse events to visible widgets
+    app.processEvents()
+    # Move away from the documented defaults first.
+    win.height_spin.setValue(0.9)
+    win.head_preset_buttons[6.5].click()
+    assert win.height_slider.value() == 90 and win._head_count() == 6.5
+
+    QTest.mouseDClick(win.height_slider, Qt.LeftButton)
+    assert win.height_slider.value() == 100 and win.height_spin.value() == 1.0  # PROPORTION_DEFAULTS["height_scale"]
+    QTest.mouseDClick(win.head_slider, Qt.LeftButton)
+    assert win._head_count() == 7.5 and win.head_preset_buttons[7.5].isChecked()  # PROPORTION_DEFAULTS["head_count"]
+
+    # Normal clicking still moves the handle, and the new values persist through the usual save path.
+    rect = win.height_slider.rect()
+    QTest.mouseClick(win.height_slider, Qt.LeftButton, pos=QPoint(rect.width() // 4, rect.height() // 2))
+    assert win.height_slider.value() != 100
+    win._save_proportions()
+    saved = json.loads((tmp_path / "install.json").read_text(encoding="utf-8"))["proportions"]
+    assert saved["height_scale"] == pytest.approx(win.height_spin.value()) and saved["head_count"] == 7.5
+    win.close()
+
+
+def test_drop_png_previews_on_the_sheet_tab_and_is_ignored_while_generating(app, tmp_path, no_services):
+    png = _png(tmp_path / "dropped.png", "red")
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    win.tab_buttons["skeleton"].setChecked(True)  # start on a different tab
+    win._drop_files([png])
+    assert win.image_view.has_image() and win.live_sheet == png
+    assert win.tab_buttons["sheet"].isChecked()  # the drop previews on the Character sheet tab
+
+    # While a run is in flight a drop is ignored safely: it cannot clobber the live preview.
+    win.image_view.set_image(None)
+    win.live_sheet = None
+    win.generating = True
+    win._drop_files([png])
+    assert not win.image_view.has_image() and win.live_sheet is None
+    win.close()
+
+
+def test_drop_glb_loads_the_model_and_bad_paths_are_skipped(app, tmp_path, no_services, monkeypatch):
+    glb = tmp_path / "dropped.glb"
+    glb.write_bytes(b"glTF")
+    loaded = []
+    monkeypatch.setattr(app_window.MainWindow, "_load_model", lambda self, path: loaded.append(path))
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    win._drop_files([glb, tmp_path / "missing.glb", tmp_path / "notes.txt"])
+    assert loaded == [glb]  # the GLB loads via _load_model; a missing file and other types are skipped
+
+    win.generating = True
+    win._drop_files([glb])
+    assert loaded == [glb]  # ignored while a run is in flight
+    win.close()
+
+
+def test_preview_stack_delivers_dropped_urls_to_the_window(app, tmp_path, no_services):
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+
+    png = _png(tmp_path / "dropped.png")
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(png)), QUrl("https://example.com/remote.png")])  # the remote URL is ignored
+    # Qt delivers a Drop only to a widget that accepted its DragEnter, so send the real sequence.
+    QApplication.sendEvent(win.preview_stack, QDragEnterEvent(QPointF(5, 5), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
+    QApplication.sendEvent(win.preview_stack, QDropEvent(QPointF(5, 5), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
+    assert win.image_view.has_image() and win.live_sheet == png and win.tab_buttons["sheet"].isChecked()
     win.close()

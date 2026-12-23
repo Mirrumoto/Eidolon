@@ -4,10 +4,111 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import QFrame, QPushButton, QSizePolicy, QSlider, QWidget
 
-from .styles import ACCENT, BG, BORDER, FAINT, MUTED, TEXT
+from .styles import ACCENT, BG, BORDER, ELEV, FAINT, MUTED, TEXT
+
+
+class BrandGlyph(QWidget):
+    """The minimal Eidolon mark: an accent diamond with a core dot, drawn in code (no image files)."""
+
+    def __init__(self, size: int = 20) -> None:
+        super().__init__()
+        self._size = size
+        self.setFixedSize(size, size)
+        self.setToolTip("Eidolon")
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 (Qt API)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        s = float(self._size)
+        c = s / 2
+        outer = QPolygonF([QPointF(c, 1.5), QPointF(s - 1.5, c), QPointF(c, s - 1.5), QPointF(1.5, c)])
+        p.setPen(QPen(QColor(ACCENT), 1.6))
+        p.setBrush(Qt.NoBrush)
+        p.drawPolygon(outer)
+        inner = QPolygonF([QPointF(c, c - 3), QPointF(c + 3, c), QPointF(c, c + 3), QPointF(c - 3, c)])
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(ACCENT))
+        p.drawPolygon(inner)
+
+
+class VramPill(QWidget):
+    """Compact read-only VRAM indicator for the header: a mini usage bar and a GB readout.
+
+    Fixed size, so live updates never shove the rest of the header sideways. Degrades to a subtle
+    "VRAM: —" when ComfyUI cannot be reached or does not report its memory; the total is only shown
+    when /system_stats actually carries it.
+    """
+
+    WIDTH = 150
+    HEIGHT = 18
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self._used: Optional[float] = None
+        self._total: Optional[float] = None
+        self.setToolTip("Video memory in use could not be read.")
+
+    def set_stats(self, used: Optional[float], total: Optional[float]) -> None:
+        """Record the latest /system_stats reading; (None, None) is the degraded "VRAM: —" state."""
+        self._used, self._total = used, total
+        if used is None:
+            self.setToolTip("Video memory in use could not be read from ComfyUI.")
+        elif total:
+            self.setToolTip(f"VRAM in use: {used:.1f} GB of {total:.0f} GB (ComfyUI)")
+        else:
+            self.setToolTip(f"VRAM in use: {used:.1f} GB (the card total is not reported)")
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 (Qt API)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        p.setPen(QPen(QColor(BORDER), 1))
+        p.setBrush(QColor(ELEV))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), (h - 1) / 2, (h - 1) / 2)
+        font = QFont(self.font())
+        font.setPointSizeF(7.5)
+        font.setWeight(QFont.DemiBold)
+        p.setFont(font)
+        if self._used is None:
+            p.setPen(QColor(FAINT))
+            p.drawText(self.rect(), Qt.AlignCenter, "VRAM: \u2014")
+            return
+        frac = self._used / self._total if self._total and self._total > 0 else None
+        if frac is not None:
+            fill_w = max(0.0, min(1.0, frac)) * (w - 3)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(ACCENT))
+            p.drawRoundedRect(QRectF(1.5, 1.5, fill_w, h - 3), (h - 3) / 2, (h - 3) / 2)
+        text = f"VRAM {self._used:.1f} / {self._total:.0f} GB" if self._total else f"VRAM {self._used:.1f} GB"
+        p.setPen(QColor(TEXT))
+        p.drawText(self.rect(), Qt.AlignCenter, text)
+
+
+class ResettableSlider(QSlider):
+    """A slider whose double-click restores its documented default; dragging and single clicks are untouched."""
+
+    def __init__(self, orientation: Qt.Orientation, default_value: int, parent: Optional[QWidget] = None) -> None:
+        super().__init__(orientation, parent)
+        self._default = default_value
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self.setValue(self._default)
+        event.accept()
+
+
+class ClickableCard(QFrame):
+    """A framed card that emits ``clicked`` on a left press inside it (history filmstrip cards)."""
+
+    clicked = Signal()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
 
 
 def make_disclosure(text: str, target: QWidget, checked: bool = False) -> QPushButton:

@@ -25,12 +25,13 @@ from ..hardware import detect_hardware
 from ..manifest import Manifest
 from ..runtime.glb import load_glb
 from ..runtime.llm import LlmClient, LlmError, is_server_error, is_unavailable
-from ..runtime.orchestrator import Cancelled, PipelineError, RunResult, run_pipeline
+from ..runtime.orchestrator import Cancelled, PipelineError, RunResult, run_pipeline, vram_stats
 from ..runtime.prompts import (
     EXAMPLE_SPEC, PROMPT_RULES, RESOLUTIONS, CharacterSpec, PoseParams, build_prompts, compose_positive,
     default_rule_state, example_prompts, example_subject, find_conflicts, subject_from_spec,
 )
 from ..runtime.progress import Snapshot
+from ..runtime.outputs import RunGroup, classify, scan_runs
 from ..runtime.services import ServiceManager
 from ..runtime.skeleton import KIBBE, POSE_PRESETS, Skeleton, SkeletonError, frame_params, measurements, write_wireframe
 from ..updates import check_for_updates
@@ -39,7 +40,7 @@ from .model_dialog import ModelDialog
 from .model_view import ModelView
 from .skeleton_editor import SkeletonEditor
 from .styles import ACCENT, DISABLED, ELEV, ERR, FAINT, MUTED, OK, TEXT, WARN_SOFT, apply_theme, apply_window_chrome, repolish
-from .widgets import ImageView, make_disclosure
+from .widgets import BrandGlyph, ClickableCard, ImageView, ResettableSlider, VramPill, make_disclosure
 
 APP_TITLE = "Eidolon"
 RESOLUTION_NAME = {"standard": "Standard", "large": "Large"}
@@ -58,8 +59,13 @@ MULTIPLIER_RANGE = (0.85, 1.30)
 WIRE_SIZES = (("large", "1536 \u00d7 1024 (default)"), ("standard", "1152 \u00d7 768"))  # same " w × h " format as the sheet size buttons
 MERGE_BACKENDS = (("Auto (Blender if found)", False), ("Pure Python", True))
 INSPECTOR_TABS = (("concept", "Concept"), ("body", "Body & Rig"), ("pipeline", "Pipeline"))
+# The preview viewport's tabs; stack order must match (sheet, cut-outs, skeleton editor).
+PREVIEW_TABS = (("skeleton", "Skeleton"), ("sheet", "Character sheet"), ("cutouts", "Cutouts"))
 PROPORTION_DEFAULTS = {"height_scale": 1.0, "head_count": 7.5, "head_scale_multiplier": 1.15}
 JOINT_READOUT_HINT = "Hover a handle to see its values; drag to reshape."
+HISTORY_LIMIT = 12  # most recent output runs the filmstrip shows (bounded lazy load)
+THUMB_SIZE = (116, 84)  # filmstrip thumbnail box; cards are a fixed width so the strip never reflows
+VRAM_POLL_MS = 2500  # gentle /system_stats heartbeat for the header VRAM pill; off the UI thread, never blocking
 
 
 class FuncWorker(QThread):
@@ -81,9 +87,30 @@ class FuncWorker(QThread):
             self.err.emit(f"Unexpected error: {exc}")
 
 
+class _PreviewStack(QStackedWidget):
+    """The viewport stack with drag-and-drop enabled: dropped file URLs are handed to the window as paths."""
+
+    files_dropped = Signal(list)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+
+
 class MainWindow(QMainWindow):
     status_text = Signal(str)
     progress_signal = Signal(object)
+    files_signal = Signal(object)
 
     def __init__(self, cfg: InstallConfig):
         super().__init__()
@@ -97,6 +124,14 @@ class MainWindow(QMainWindow):
         self.model_view: Optional[ModelView] = None
         self.ready = False
         self.generating = False
+        # Live-preview state: what the current (or a selected history) run has shown so far. Cleared
+        # at the start of every run so no image from an earlier run can linger in the viewport.
+        self.live_sheet: Optional[Path] = None
+        self.cutout_files: dict[str, Path] = {}
+        self.preview_run: Optional[RunGroup] = None  # a filmstrip-selected history run, when clicked
+        self.history_runs: list[RunGroup] = []
+        self._history_cards: list[ClickableCard] = []
+        self._sheet_shown = False  # the finished sheet takes over the viewport once per run
         self.shown_style = cfg.prompt_style
         self.manifest = Manifest.load()
         self.gpu_total_gb = self._gpu_total()
@@ -156,11 +191,19 @@ class MainWindow(QMainWindow):
         self.statusBar().setSizeGripEnabled(False)
         self.status_text.connect(self._set_status)
         self.progress_signal.connect(self._on_progress)
+        self.files_signal.connect(self._on_run_files)
 
         self._update_service_label()
         self._run_async(self._start_comfy, self._comfy_ready, self._comfy_failed)
         if self.llm:  # start the assistant right away, in parallel with the image engine
             self._run_async(self._start_llm, self._llm_ready, self._llm_failed)
+        # Gentle /system_stats heartbeat for the header VRAM pill. Each read runs off the UI thread;
+        # until ComfyUI answers (or if it never does) the pill sits in its subtle "VRAM: —" state.
+        self._vram_inflight = False
+        self._vram_timer = QTimer(self)
+        self._vram_timer.setInterval(VRAM_POLL_MS)
+        self._vram_timer.timeout.connect(self._poll_vram)
+        self._vram_timer.start()
 
     # -- hardware / resolution ------------------------------------------------
     def _gpu_total(self) -> float:
@@ -183,6 +226,7 @@ class MainWindow(QMainWindow):
         bar.setObjectName("header")
         row = QHBoxLayout(bar)
         row.setContentsMargins(24, 10, 16, 10)
+        row.addWidget(BrandGlyph())
         brand = QLabel(APP_TITLE)
         brand.setObjectName("brand")
         self.svc_label = QLabel("")
@@ -191,9 +235,11 @@ class MainWindow(QMainWindow):
         # Reserved width for the longest state pair ("Image engine: generating  Assistant: starting"):
         # swapping states must not shove the model button and menu sideways.
         self.svc_label.setMinimumWidth(310)
+        # Fixed-width telemetry pill: live VRAM updates can never reflow the header row.
+        self.vram_pill = VramPill()
         self.model_btn = QPushButton(self._model_button_text())
         self.model_btn.setObjectName("ghost")
-        self.model_btn.setToolTip("Install other image models and switch between them")
+        self.model_btn.setToolTip(self._model_button_tooltip())
         self.model_btn.clicked.connect(self._open_models)
         more = QPushButton("•••")
         more.setObjectName("ghost")
@@ -201,6 +247,8 @@ class MainWindow(QMainWindow):
         more.setMenu(self._build_menu(more))
         row.addWidget(brand)
         row.addStretch(1)
+        row.addWidget(self.vram_pill)
+        row.addSpacing(8)
         row.addWidget(self.svc_label)
         row.addSpacing(8)
         row.addWidget(self.model_btn)
@@ -212,6 +260,20 @@ class MainWindow(QMainWindow):
 
     def _model_button_text(self) -> str:
         return f"Model: {self._model_label()}  \u25be"
+
+    def _model_button_tooltip(self) -> str:
+        """Concise cues for the active model, strictly from fields present in data/manifest.json."""
+        model = self.manifest.image_models[self.cfg.image_model]
+        lines = [f"{model['title']} \u2014 {model['tagline']}",
+                 "Click to install other image models and switch between them."]
+        vram = []
+        if model.get("min_total_vram_gb"):
+            vram.append(f"{model['min_total_vram_gb']:g} GB minimum")
+        if model.get("recommended_vram_gb"):
+            vram.append(f"{model['recommended_vram_gb']:g} GB recommended")
+        if vram:
+            lines.insert(1, "VRAM: " + " \u00b7 ".join(vram))
+        return "\n".join(lines)
 
     def _build_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(parent)
@@ -538,7 +600,7 @@ class MainWindow(QMainWindow):
         self.preview_tab = "skeleton"
         self.tab_buttons: dict[str, QPushButton] = {}
         tab_group = QButtonGroup(self)
-        for key, text in (("skeleton", "Skeleton"), ("sheet", "Character sheet")):
+        for key, text in PREVIEW_TABS:
             tab = QPushButton(text)
             tab.setObjectName("seg")
             tab.setCheckable(True)
@@ -552,16 +614,24 @@ class MainWindow(QMainWindow):
         stage.setObjectName("stage")
         sl = QVBoxLayout(stage)
         sl.setContentsMargins(4, 4, 4, 4)
-        self.preview_stack = QStackedWidget()
+        self.preview_stack = _PreviewStack()  # accepts dropped .png / .glb files (see _drop_files)
+        self.preview_stack.files_dropped.connect(self._drop_files)
         self.image_view = ImageView("No preview yet", "Your character sheet will appear here once it is generated.")
-        self.image_view.clicked.connect(lambda: self.last and self.last.image_files and self._open_path(self.last.image_files[0]))
-        self.preview_stack.addWidget(self.image_view)
-        self.preview_stack.addWidget(self._progress_page())
-        self.preview_stack.addWidget(self._skeleton_page())
+        self.image_view.clicked.connect(self._open_current_sheet)
+        self.preview_stack.addWidget(self.image_view)  # 0: Character sheet
+        self.preview_stack.addWidget(self._cutouts_page())  # 1: Cut-outs, filled in live during the 2D pass
+        self.preview_stack.addWidget(self._skeleton_page())  # 2: Skeleton
         sl.addWidget(self.preview_stack)
         for key, tab in self.tab_buttons.items():
             tab.toggled.connect(lambda on, k=key: on and self._show_preview_tab(k))
         lay.addWidget(stage, 3)
+
+        # The progress HUD docks under the viewport: a run no longer blanks the canvas, the sheet /
+        # cut-outs / skeleton stay visible while the stage, bar and ticking numbers update below.
+        self.hud = self._progress_hud()
+        lay.addWidget(self.hud)
+
+        lay.addWidget(self._history_strip())
 
         self.model_caption = self._caption("3D model  \u00b7  drag to turn, scroll to zoom, double-click to reset")
         lay.addWidget(self.model_caption)
@@ -595,13 +665,197 @@ class MainWindow(QMainWindow):
         orow.addStretch(1)
         for b in (self.open_folder, self.open_sheet, self.open_model):
             orow.addWidget(b)
-        self.open_model.clicked.connect(lambda: self.last and self._open_path(self._primary_glb(self.last)))
-        self.open_sheet.clicked.connect(lambda: self.last and self.last.image_files and self._open_path(self.last.image_files[0]))
+        self.open_model.clicked.connect(self._open_current_model)
+        self.open_sheet.clicked.connect(self._open_current_sheet)
         self.open_folder.clicked.connect(lambda: self._open_path(self.cfg.comfy_dir / "output"))
         self.open_folder.setEnabled(True)
         lay.addLayout(orow)
         self.tab_buttons[self.preview_tab].setChecked(True)
         return w
+
+    def _cutouts_page(self) -> QWidget:
+        """Front / left / back cut-outs side by side, filled in as the running job saves them."""
+        page = QWidget()
+        lay = QHBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        self.cutout_views: dict[str, ImageView] = {}
+        for view in ("front", "left", "back"):
+            iv = ImageView(f"{view.capitalize()} view", "The split views appear here as soon as the 2D pass saves them.")
+            iv.setMinimumSize(150, 150)  # three side by side must fit the panel beside the inspector
+            iv.clicked.connect(lambda v=view: self._open_cutout(v))
+            self.cutout_views[view] = iv
+            lay.addWidget(iv, 1)
+        return page
+
+    def _open_cutout(self, view: str) -> None:
+        path = self.cutout_files.get(view)
+        if path is not None and path.is_file():
+            self._open_path(path)
+
+    # -- runs / history filmstrip ------------------------------------------------
+    def _history_strip(self) -> QWidget:
+        """A slim, collapsed-by-default strip under the viewport: recent output runs as thumbnail
+        cards. The folder scan runs off the UI thread and is capped at HISTORY_LIMIT runs."""
+        strip = QFrame()
+        strip.setObjectName("strip")
+        lay = QVBoxLayout(strip)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.strip_toggle = QPushButton("\u25b8  Runs")
+        self.strip_toggle.setObjectName("disclosure")
+        self.strip_toggle.setCheckable(True)
+        self.strip_toggle.setCursor(Qt.PointingHandCursor)
+        self.strip_toggle.setToolTip("Recent generations found in the output folder")
+        self.strip_count = QLabel("")
+        self.strip_count.setObjectName("caption")
+        self.strip_toggle.toggled.connect(self._strip_toggled)
+        top.addWidget(self.strip_toggle)
+        top.addWidget(self.strip_count)
+        top.addStretch(1)
+        lay.addLayout(top)
+
+        self.strip_body = QWidget()
+        self.strip_body.setVisible(False)  # compact by default: it must not crowd the canvas
+        bl = QVBoxLayout(self.strip_body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(0)
+        self.strip_scroll = QScrollArea()
+        self.strip_scroll.setWidgetResizable(False)
+        self.strip_scroll.setFrameShape(QFrame.NoFrame)
+        self.strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.strip_scroll.setMaximumHeight(THUMB_SIZE[1] + 62)  # one row of cards, never taller
+        self.strip_row = QWidget()
+        self.strip_layout = QHBoxLayout(self.strip_row)
+        self.strip_layout.setContentsMargins(0, 0, 4, 0)
+        self.strip_layout.setSpacing(8)
+        self.strip_scroll.setWidget(self.strip_row)
+        bl.addWidget(self.strip_scroll)
+        lay.addWidget(self.strip_body)
+        return strip
+
+    def _strip_toggled(self, on: bool) -> None:
+        self.strip_toggle.setText("\u25be  Runs" if on else "\u25b8  Runs")
+        self.strip_body.setVisible(on)
+        if on:
+            self._scan_history()  # bounded lazy load: only an expanded strip pays for the scan
+
+    def _scan_history(self) -> None:
+        """Scan <comfy_dir>/output off the UI thread; results arrive via _history_scanned."""
+        self._run_async(lambda: scan_runs(self.cfg.comfy_dir / "output", limit=HISTORY_LIMIT),
+                        self._history_scanned, lambda _msg: None)
+
+    def _history_scanned(self, groups: list) -> None:
+        for card in self._history_cards:  # rebuild the row from scratch; stale cards go with it
+            card.hide()
+            card.setParent(None)
+            card.deleteLater()
+        self._history_cards = []
+        self.history_runs = list(groups)
+        self.strip_count.setText(f"{len(groups)} recent" if groups else "No outputs yet")
+        for group in groups:
+            card = self._history_card(group)
+            self._history_cards.append(card)
+            self.strip_layout.addWidget(card)
+
+    def _history_card(self, group: RunGroup) -> ClickableCard:
+        card = ClickableCard()
+        card.setObjectName("thumb")
+        card.setProperty("clickable", True)
+        card.setCursor(Qt.PointingHandCursor)
+        card.setFixedWidth(THUMB_SIZE[0] + 16)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(4)
+
+        thumb = QLabel()
+        thumb.setAlignment(Qt.AlignCenter)
+        thumb.setFixedSize(*THUMB_SIZE)
+        pix = self._thumb_pixmap(group)
+        if pix is not None:
+            thumb.setPixmap(pix)
+        else:  # a run with only meshes: no picture to show, the badges say what it is
+            thumb.setText("3D model" if group.glb else "No preview")
+            thumb.setObjectName("caption")
+        lay.addWidget(thumb)
+
+        stamp = time.strftime("%m-%d %H:%M", time.localtime(group.newest_mtime())) if group.newest_mtime() else ""
+        caption = QLabel(f"{stamp}  \u00b7  {group.label()}")
+        caption.setObjectName("caption")
+        caption.setToolTip(group.label())
+        lay.addWidget(caption)
+
+        badges = QHBoxLayout()
+        badges.setSpacing(4)
+        for text in group.badges:
+            tag = QLabel(text)
+            tag.setObjectName("tag")
+            tag.setAlignment(Qt.AlignCenter)
+            badges.addWidget(tag)
+        badges.addStretch(1)
+        lay.addLayout(badges)
+
+        card.clicked.connect(lambda g=group: self._preview_history_run(g))
+        return card
+
+    def _thumb_pixmap(self, group: RunGroup) -> Optional[QPixmap]:
+        for path in [group.sheet, *group.cutouts.values()]:
+            if path is not None and path.is_file():
+                pix = QPixmap(str(path))
+                if not pix.isNull():
+                    return pix.scaled(*THUMB_SIZE, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return None
+
+    def _preview_history_run(self, group: RunGroup) -> None:
+        """Preview a past run: its sheet and cut-outs in the viewport, its model in the 3D stage."""
+        self.preview_run = group
+        for card, g in zip(self._history_cards, self.history_runs):  # selection highlight follows the click
+            selected = g is group
+            if (card.property("selected") is True) != selected:
+                card.setProperty("selected", selected)
+                repolish(card)
+        sheet = group.sheet
+        if sheet is not None and sheet.is_file():
+            pix = QPixmap(str(sheet))
+            if not pix.isNull():
+                self.image_view.set_image(pix)
+                if not self.generating:
+                    self.tab_buttons["sheet"].setChecked(True)
+        for view in ("front", "left", "back"):
+            path = group.cutouts.get(view)
+            pix = QPixmap(str(path)) if path is not None and path.is_file() else None
+            self.cutout_views[view].set_image(pix if pix is not None and not pix.isNull() else None)
+        glb = group.glb
+        self.open_sheet.setEnabled(sheet is not None and sheet.is_file())
+        self.open_model.setEnabled(glb is not None and glb.is_file())
+        if glb is not None and glb.is_file():
+            self._load_model(glb)
+
+    def _current_glb(self) -> Optional[Path]:
+        """The model the footer buttons act on: the selected history run's, else the last result's."""
+        if self.preview_run is not None:
+            return self.preview_run.glb
+        return self._primary_glb(self.last) if self.last is not None else None
+
+    def _current_sheet(self) -> Optional[Path]:
+        if self.preview_run is not None:
+            return self.preview_run.sheet
+        if self.last is not None and self.last.image_files:
+            return self.last.image_files[0]
+        return self.live_sheet
+
+    def _open_current_model(self) -> None:
+        glb = self._current_glb()
+        if glb is not None:
+            self._open_path(glb)
+
+    def _open_current_sheet(self) -> None:
+        sheet = self._current_sheet()
+        if sheet is not None:
+            self._open_path(sheet)
 
     def _skeleton_page(self) -> QWidget:
         """The editor with live numbers under it: the active joint's values and the figure's proportions."""
@@ -621,40 +875,80 @@ class MainWindow(QMainWindow):
         self._refresh_measurements()
         return page
 
-    def _progress_page(self) -> QWidget:
-        page = QWidget()
-        outer = QVBoxLayout(page)
-        inner = QWidget()
-        inner.setFixedWidth(440)  # a fixed column: the ticking step/ETA/elapsed text can no longer resize it mid-run
-        lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
-        eyebrow = QLabel("GENERATING")
-        eyebrow.setObjectName("eyebrow")
+    def _progress_hud(self) -> QWidget:
+        """The slim docked progress bar shown under the viewport during a run.
+
+        Stage title, "X of 12" counter, progress bar and the step / ETA / elapsed line stay visible
+        while the canvas keeps showing the sheet or cut-outs. The chevron reveals the twelve-stage
+        checklist; the counter and detail use fixed / monospace widths so ticking numbers cannot
+        jitter the layout mid-run.
+        """
+        hud = QFrame()
+        hud.setObjectName("hud")
+        hud.setVisible(False)  # only a run shows it; between runs the viewport owns the card
+        lay = QVBoxLayout(hud)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(4)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.hud_toggle = QPushButton("\u25b8")
+        self.hud_toggle.setObjectName("disclosure")
+        self.hud_toggle.setCheckable(True)
+        self.hud_toggle.setCursor(Qt.PointingHandCursor)
+        self.hud_toggle.setToolTip("Show the stage checklist")
+        self.hud_toggle.setFixedWidth(24)
+        self.hud_toggle.toggled.connect(self._hud_toggled)
         self.stage_label = QLabel("")
         self.stage_label.setObjectName("heading")
-        self.stage_label.setWordWrap(True)
+        self.stage_label.setWordWrap(False)
+        self.stage_counter = QLabel("")
+        self.stage_counter.setObjectName("caption")
+        mono = self.stage_counter.font()
+        mono.setFamilies(["Cascadia Mono", "Consolas", "monospace"])
+        self.stage_counter.setFont(mono)
+        self.stage_counter.setFixedWidth(72)  # "12 of 12" fits; the ticking counter never reflows the row
+        self.stage_counter.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(self.hud_toggle)
+        row.addWidget(self.stage_label, 1)
+        row.addWidget(self.stage_counter)
+        lay.addLayout(row)
+
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
+        lay.addWidget(self.bar)
+
         self.detail_label = QLabel("")
         self.detail_label.setObjectName("muted")
-        self.detail_label.setWordWrap(True)  # wraps instead of forcing the fixed column wider when a stage runs long
+        detail_font = self.detail_label.font()
+        detail_font.setFamilies(["Cascadia Mono", "Consolas", "monospace"])
+        self.detail_label.setFont(detail_font)
+        self.detail_label.setWordWrap(True)  # wraps instead of forcing the HUD wider when a stage runs long
+        lay.addWidget(self.detail_label)
+
         self.idle_label = QLabel("")
         self.idle_label.setObjectName("warn")
         self.idle_label.setWordWrap(True)
         self.idle_label.setVisible(False)
+        lay.addWidget(self.idle_label)
+
+        # The checklist lives in a collapsible body: collapsed by default so the HUD stays slim.
+        self.checklist_body = QWidget()
+        cl = QVBoxLayout(self.checklist_body)
+        cl.setContentsMargins(28, 2, 0, 0)
+        cl.setSpacing(0)
         self.checklist = QLabel("")
         self.checklist.setTextFormat(Qt.RichText)
         self.checklist.setWordWrap(False)
-        for item in (eyebrow, self.stage_label, self.bar, self.detail_label, self.idle_label):
-            lay.addWidget(item)
-        lay.addSpacing(10)
-        lay.addWidget(self.checklist)
-        outer.addStretch(1)
-        outer.addWidget(inner, 0, Qt.AlignHCenter)
-        outer.addStretch(1)
-        return page
+        cl.addWidget(self.checklist)
+        self.checklist_body.setVisible(False)
+        lay.addWidget(self.checklist_body)
+        return hud
+
+    def _hud_toggled(self, on: bool) -> None:
+        self.hud_toggle.setText("\u25be" if on else "\u25b8")
+        self.checklist_body.setVisible(on)
 
     @staticmethod
     def _caption(text: str) -> QLabel:
@@ -769,8 +1063,10 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._caption("Proportions & Skeleton"))
 
         lay.addWidget(self._caption("Height scale"))
-        self.height_slider = QSlider(Qt.Horizontal)
+        # Double-clicking the slider restores the documented default (PROPORTION_DEFAULTS); dragging is untouched.
+        self.height_slider = ResettableSlider(Qt.Horizontal, round(PROPORTION_DEFAULTS["height_scale"] * 100))
         self.height_slider.setRange(round(HEIGHT_RANGE[0] * 100), round(HEIGHT_RANGE[1] * 100))
+        self.height_slider.setToolTip("Double-click to reset to the default height.")
         self.height_spin = QDoubleSpinBox()
         self.height_spin.setRange(*HEIGHT_RANGE)
         self.height_spin.setDecimals(2)
@@ -791,8 +1087,9 @@ class MainWindow(QMainWindow):
         lay.addLayout(row)
 
         lay.addWidget(self._caption("Head count (heads tall)"))
-        self.head_slider = QSlider(Qt.Horizontal)
+        self.head_slider = ResettableSlider(Qt.Horizontal, round(PROPORTION_DEFAULTS["head_count"] * HEAD_STEPS_PER_UNIT))
         self.head_slider.setRange(round(HEAD_RANGE[0] * HEAD_STEPS_PER_UNIT), round(HEAD_RANGE[1] * HEAD_STEPS_PER_UNIT))
+        self.head_slider.setToolTip("Double-click to reset to the default head count.")
         self.head_label = QLabel("")
         self.head_label.setFixedWidth(72)
         self.head_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -1021,8 +1318,9 @@ class MainWindow(QMainWindow):
         self.preview_tab = key
         for widget in (self.model_caption, self.model_stage):  # the editor gets the room of the 3D view
             widget.setVisible(key != "skeleton")
-        if not self.generating:  # the progress page owns the stage during a run
-            self.preview_stack.setCurrentIndex(2 if key == "skeleton" else 0)
+        # The docked HUD owns progress now, so tab switching stays live during a run: the viewport
+        # shows whatever the user picks while the sheet / cut-outs keep arriving underneath it.
+        self.preview_stack.setCurrentIndex({"sheet": 0, "cutouts": 1, "skeleton": 2}[key])
 
     def _save_skeleton_to(self, path: Path) -> None:
         path.write_text(json.dumps(self.skeleton.to_dict(), indent=2), encoding="utf-8")
@@ -1146,9 +1444,27 @@ class MainWindow(QMainWindow):
         self._refresh_wire_options()
         self.neg_note.setVisible(self.cfg.image_model == "zimage")
         self.model_btn.setText(self._model_button_text())
+        self.model_btn.setToolTip(self._model_button_tooltip())
         self.statusBar().showMessage(f"Switched to {self._model_label()}.", 8000)
 
     # -- services -------------------------------------------------------------
+    def _poll_vram(self) -> None:
+        """Read /system_stats off the UI thread for the header pill; never blocks, never assumes CUDA."""
+        if self._vram_inflight:
+            return  # a read is still out: skip this tick rather than pile up threads
+        self._vram_inflight = True
+        self._run_async(lambda: vram_stats(self.cfg.comfy_url), self._vram_polled, self._vram_unreadable)
+
+    def _vram_polled(self, stats: Optional[tuple]) -> None:
+        self._vram_inflight = False
+        used, total = stats if stats is not None else (None, None)
+        self.vram_pill.set_stats(used, total)
+
+    def _vram_unreadable(self, _msg: str) -> None:
+        """The read itself failed: degrade to the subtle "VRAM: —" state without logging noise."""
+        self._vram_inflight = False
+        self.vram_pill.set_stats(None, None)
+
     def _update_service_label(self) -> None:
         # While a run is in flight the window knows the engine is busy; show that instead of a frozen "ready".
         engine = "generating" if self.generating else self.comfy_state
@@ -1369,7 +1685,18 @@ class MainWindow(QMainWindow):
         self._update_service_label()  # the engine dot flips to "generating" for the whole run
         self.gen_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
-        self.preview_stack.setCurrentIndex(1)
+        # The docked HUD replaces the old full-viewport progress page: the canvas keeps showing
+        # whatever tab is up, so every stale image of the previous run is cleared here instead.
+        self.hud.setVisible(True)
+        self.hud_toggle.setChecked(False)  # the checklist starts collapsed for every run
+        self.stage_counter.setText("")
+        self.preview_run = None
+        self.live_sheet = None
+        self.cutout_files.clear()
+        self._sheet_shown = False
+        self.image_view.set_image(None)
+        for iv in self.cutout_views.values():
+            iv.set_image(None)
         self.bar.setRange(0, 0)
         self.stage_label.setText("Starting...")
         self.detail_label.setText("")
@@ -1395,6 +1722,7 @@ class MainWindow(QMainWindow):
                 run_head_pass=merge, merge_head=merge, force_python_merge=force_python,
                 head_scale_multiplier=multiplier,
                 blender_path=Path(self.cfg.blender_path) if self.cfg.blender_path else None,
+                on_files=lambda paths: self.files_signal.emit(paths),  # live sheet / cut-out preview
             )
 
         self._run_async(job, self._gen_ok, self._gen_err)
@@ -1406,6 +1734,7 @@ class MainWindow(QMainWindow):
             self.bar.setRange(0, 1000)
             self.bar.setValue(int(snap.fraction * 1000))
         self.stage_label.setText(snap.headline)
+        self.stage_counter.setText(f"{snap.stage_index} of {snap.stage_count}" if snap.stage_count else "")
         self.detail_label.setText(snap.detail)
         self.idle_label.setText(snap.note)
         self.idle_label.setVisible(bool(snap.note))
@@ -1417,6 +1746,54 @@ class MainWindow(QMainWindow):
             weight = "600" if state == "active" else "400"
             lines.append(f"<span style='color:{color}'>{mark}</span>&nbsp;&nbsp;<span style='color:{text_color}; font-weight:{weight}'>{label}</span>")
         self.checklist.setText("<br>".join(lines))
+
+    def _on_run_files(self, paths: list) -> None:
+        """Live preview of files the running job has just saved.
+
+        Stale images cannot reach here: the orchestrator only reports files written after this run
+        started (matched by mtime), and _generate cleared the viewport at the start of the run.
+        """
+        for path in paths:
+            kind = classify(path)
+            if kind == "sheet":
+                pix = QPixmap(str(path))
+                if pix.isNull():
+                    continue
+                self.image_view.set_image(pix)
+                self.live_sheet = path
+                if not self._sheet_shown:  # the finished sheet takes over the viewport once per run
+                    self._sheet_shown = True
+                    self.tab_buttons["sheet"].setChecked(True)
+            elif kind in ("front", "left", "back"):
+                pix = QPixmap(str(path))
+                if pix.isNull():
+                    continue
+                self.cutout_views[kind].set_image(pix)
+                self.cutout_files[kind] = path
+
+    def _drop_files(self, paths: list[Path]) -> None:
+        """Drag-and-drop onto the viewport: a .png previews on the Character sheet tab, a .glb loads into the 3D stage.
+
+        Ignored while a run is in flight so a drop cannot clobber the live preview; unreadable or missing
+        files are skipped quietly. The skeleton editor's own handle dragging is unaffected: it lives inside
+        the stack and only ever sees mouse press / move / release events.
+        """
+        if self.generating:
+            return
+        for path in paths:
+            suffix = path.suffix.lower()
+            if suffix == ".png":
+                pix = QPixmap(str(path))
+                if pix.isNull():
+                    continue  # unreadable image: ignore quietly, like a missing file
+                self.preview_run = None  # the drop supersedes any filmstrip selection, exactly as a new run does
+                self.image_view.set_image(pix)
+                self.live_sheet = path
+                self.tab_buttons["sheet"].setChecked(True)
+            elif suffix == ".glb":
+                if not path.is_file():
+                    continue
+                self._load_model(path)  # load failures surface through the existing _model_failed note
 
     def _cancel(self) -> None:
         self.cancel.set()
@@ -1431,6 +1808,7 @@ class MainWindow(QMainWindow):
         self.merge_box.setEnabled(True)
         self.wire_combo.setEnabled(True)
         self.bar.setRange(0, 1000)
+        self.hud.setVisible(False)  # the docked HUD only lives for the duration of a run
         self._show_preview_tab(self.preview_tab)
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(True)
@@ -1439,7 +1817,15 @@ class MainWindow(QMainWindow):
 
     def _gen_ok(self, result: RunResult) -> None:
         self.last = result
+        self.preview_run = None  # the fresh result supersedes any filmstrip selection
         self._gen_done()
+        for path in result.image_files:  # the run's own files: fill the cut-out views as well
+            kind = classify(path)
+            if kind in ("front", "left", "back"):
+                pix = QPixmap(str(path))
+                if not pix.isNull():
+                    self.cutout_views[kind].set_image(pix)
+                    self.cutout_files[kind] = path
         if result.image_files:
             self.image_view.set_image(QPixmap(str(result.image_files[0])))
             self.tab_buttons["sheet"].setChecked(True)
@@ -1451,6 +1837,8 @@ class MainWindow(QMainWindow):
         self.open_model.setEnabled(True)
         self.open_sheet.setEnabled(bool(result.image_files))
         self._load_model(glb)
+        if self.strip_toggle.isChecked():  # keep an expanded filmstrip current after every run
+            self._scan_history()
 
     def _load_model(self, path: Path) -> None:
         self.model_note.setText("Loading 3D preview...")
@@ -1496,6 +1884,7 @@ class MainWindow(QMainWindow):
                 return
             self.cancel.set()
         self._llm_recheck.stop()
+        self._vram_timer.stop()
         self.services.stop_all()
         event.accept()
 

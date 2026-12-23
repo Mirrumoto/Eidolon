@@ -83,6 +83,12 @@ QFrame#dock { background: $panel; border: none; border-top: 1px solid $border; }
 QFrame#sidebar { background: $panel; border: none; border-right: 1px solid $border; }
 QFrame#panel { background: $panel; border: none; border-right: 1px solid $border; }
 QFrame#stage { background: $panel; border: 1px solid $border; border-radius: 12px; }
+QFrame#hud { background: $panel; border: 1px solid $border; border-radius: 10px; }  /* docked progress bar */
+QFrame#strip { background: transparent; border: none; }  /* the collapsible runs filmstrip */
+QFrame#thumb { background: $sink; border: 1px solid $border; border-radius: 8px; }
+QFrame#thumb[clickable="true"]:hover { border: 1px solid $border_hover; }
+QFrame#thumb[selected="true"] { border: 1px solid $accent; background: $accent_tint; }
+QLabel#tag { background: $elev; color: $muted; border: 1px solid $border; border-radius: 4px; font-size: 7.5pt; font-weight: 600; }
 QFrame#card { background: $elev; border: 1px solid $border; border-radius: 10px; }
 QFrame#card[clickable="true"]:hover { border: 1px solid $border_hover; }
 QFrame#card[selected="true"] { border: 1px solid $accent; background: $accent_tint; }
