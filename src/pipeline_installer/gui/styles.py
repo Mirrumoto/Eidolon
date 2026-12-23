@@ -13,6 +13,7 @@ BG = "#0F1115"
 PANEL = "#161A21"
 ELEV = "#1D222B"
 ELEV_HOVER = "#232937"
+SINK = "#12151C"  # recessed tier: input and progress-groove fill, a well sunk into the card surface
 BORDER = "#2A313D"
 BORDER_HOVER = "#3A4352"
 TEXT = "#ECEEF2"
@@ -111,7 +112,7 @@ QPushButton#seg:checked { background: $accent_tint; border: 1px solid $accent; c
 QPushButton#seg:disabled { color: $disabled; background: $panel; }
 
 QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QDoubleSpinBox {
-    background: $elev; border: 1px solid $border; border-radius: 8px; padding: 8px 10px;
+    background: $sink; border: 1px solid $border; border-radius: 8px; padding: 8px 10px;
     selection-background-color: #2D6B75; selection-color: $text;
 }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus { border: 1px solid $accent; }
@@ -141,7 +142,7 @@ QRadioButton::indicator:checked { border: 1px solid $accent;
     background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 $accent, stop:0.45 $accent, stop:0.55 $bg, stop:1 $bg); }
 QRadioButton::indicator:disabled { border: 1px solid $border; background: $panel; }
 
-QProgressBar { background: $elev; border: none; border-radius: 3px; min-height: 6px; max-height: 6px; text-align: center; color: transparent; }
+QProgressBar { background: $sink; border: none; border-radius: 3px; min-height: 6px; max-height: 6px; text-align: center; color: transparent; }
 QProgressBar::chunk { background: $accent; border-radius: 3px; }
 
 QScrollBar:vertical { background: transparent; width: 12px; margin: 2px; }
@@ -166,9 +167,9 @@ QStatusBar::item { border: none; }
 def build_qss() -> str:
     icons = _make_icons()
     return _QSS_TEMPLATE.substitute(
-        bg=BG, panel=PANEL, elev=ELEV, elev_hover=ELEV_HOVER, border=BORDER, border_hover=BORDER_HOVER, text=TEXT, muted=MUTED,
-        faint=FAINT, disabled=DISABLED, disabled_border=DISABLED_BORDER, accent=ACCENT, accent_hover=ACCENT_HOVER,
-        accent_tint=ACCENT_TINT, ok=OK, warn=WARN, err=ERR, **icons,
+        bg=BG, panel=PANEL, elev=ELEV, elev_hover=ELEV_HOVER, sink=SINK, border=BORDER, border_hover=BORDER_HOVER,
+        text=TEXT, muted=MUTED, faint=FAINT, disabled=DISABLED, disabled_border=DISABLED_BORDER, accent=ACCENT,
+        accent_hover=ACCENT_HOVER, accent_tint=ACCENT_TINT, ok=OK, warn=WARN, err=ERR, **icons,
     )
 
 

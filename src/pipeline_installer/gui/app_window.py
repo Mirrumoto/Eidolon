@@ -53,6 +53,7 @@ HEAD_PRESETS = (("Compact", 6.5), ("Realistic", 7.5), ("Heroic", 8.5))
 MULTIPLIER_RANGE = (0.85, 1.30)
 WIRE_SIZES = (("large", "1536 \u00d7 1024 (default)"), ("standard", "1152 \u00d7 768"))  # same " w × h " format as the sheet size buttons
 MERGE_BACKENDS = (("Auto (Blender if found)", False), ("Pure Python", True))
+INSPECTOR_TABS = (("concept", "Concept"), ("body", "Body & Rig"), ("pipeline", "Pipeline"))
 PROPORTION_DEFAULTS = {"height_scale": 1.0, "head_count": 7.5, "head_scale_multiplier": 1.15}
 JOINT_READOUT_HINT = "Hover a handle to see its values; drag to reshape."
 
@@ -123,17 +124,21 @@ class MainWindow(QMainWindow):
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
         col.addWidget(self._header())
+        # Studio layout: the Inspector card and the Preview card float on the window base with a little air around them.
+        content = QWidget()
+        cl = QVBoxLayout(content)
+        cl.setContentsMargins(12, 12, 12, 12)
+        cl.setSpacing(0)
         split = QSplitter()
         split.setChildrenCollapsible(False)
-        split.setHandleWidth(1)
-        panels = ([self._chat_panel()] if self.llm else []) + [self._editor_panel(), self._preview_panel()]
-        for panel in panels:
-            split.addWidget(panel)
-        for i in range(len(panels) - 1):
-            split.setStretchFactor(i, 0)
-        split.setStretchFactor(len(panels) - 1, 1)
-        split.setSizes(([380] if self.llm else []) + [440, 540])
-        col.addWidget(split, 1)
+        split.setHandleWidth(10)  # the air between the two cards; still a grabbable divider
+        split.addWidget(self._inspector_panel())
+        split.addWidget(self._preview_panel())
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([400, 908])
+        cl.addWidget(split, 1)
+        col.addWidget(content, 1)
         self.statusBar().setSizeGripEnabled(False)
         self.status_text.connect(self._set_status)
         self.progress_signal.connect(self._on_progress)
@@ -217,63 +222,120 @@ class MainWindow(QMainWindow):
         menu.addAction(about)
         return menu
 
-    def _chat_panel(self) -> QWidget:
+    def _inspector_panel(self) -> QWidget:
+        """The left card: everything you set up, in three tabs, with Generate pinned below all of them."""
         w = QFrame()
-        w.setObjectName("panel")
-        w.setMinimumWidth(300)
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(24, 22, 24, 20)
-        lay.setSpacing(8)
-        title = QLabel("Describe your character")
-        title.setObjectName("heading")
-        self.llm_status = QLabel("")
-        self.llm_status.setWordWrap(True)
-        self.chat = QTextBrowser()
-        self.chat.setObjectName("flat")
-        self.chat.setOpenLinks(False)
-        self.chat_input = QLineEdit()
-        self.chat_input.setPlaceholderText("Describe a character or request edits...")
-        self.chat_input.returnPressed.connect(self._send_chat)
-        self.chat_input.textChanged.connect(self._refresh_send_btn)
-        self.send_btn = QPushButton("Send")
-        self.send_btn.setObjectName("secondary")  # accent outline: Generate stays the only solid primary button
-        self.send_btn.clicked.connect(self._send_chat)
-        self._refresh_send_btn()  # starts disabled: the input is empty until the user types
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addWidget(self.chat_input, 1)
-        row.addWidget(self.send_btn)
-        lay.addWidget(title)
-        lay.addWidget(self.llm_status)
-        lay.addSpacing(6)
-        lay.addWidget(self.chat, 1)
-        lay.addLayout(row)
-        self._refresh_llm_status()
-        self._chat_add("Assistant", "Hi! Describe the character you want and I will write the prompts. "
-                                    "Then ask for changes, like \"make her older\" or \"give her a red jacket\".")
+        w.setObjectName("card")  # elevated surface tier: a faint-bordered card floating on the window base
+        w.setMinimumWidth(360)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(20, 16, 20, 14)
+        outer.setSpacing(10)
+
+        # Built in dependency order: the proportions and the wire combo exist before the sheet size buttons
+        # are checked (that fires _resolution_changed, which syncs both prompts and the combo).
+        prop_section = self._proportions_section()
+        # Created before the sheet size buttons are checked, but placed in the Pipeline tab's Advanced
+        # disclosure: it auto-follows the Sheet size choice and only overrides it when changed directly.
+        self.wire_combo = QComboBox()
+        for key, label in WIRE_SIZES:
+            self.wire_combo.addItem(label, key)
+        self.wire_combo.setToolTip("The wireframe strip is always the size of the sheet it guides; changing this changes the sheet size.")
+        self.wire_combo.currentIndexChanged.connect(self._wire_combo_changed)  # connected last: it drives the sheet size buttons
+        concept = self._concept_page()  # checks the saved sheet size and refreshes the wire options
+
+        tabs = QHBoxLayout()
+        tabs.setSpacing(6)
+        self.inspector_tab = "concept"
+        self.inspector_buttons: dict[str, QPushButton] = {}
+        group = QButtonGroup(self)
+        for key, text in INSPECTOR_TABS:
+            btn = QPushButton(text)
+            btn.setObjectName("seg")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            group.addButton(btn)
+            self.inspector_buttons[key] = btn
+            tabs.addWidget(btn, 1)
+        outer.addLayout(tabs)
+
+        # Every page stays alive in the stack, so widget state survives tab switches.
+        self.inspector_stack = QStackedWidget()
+        self.inspector_stack.addWidget(self._scroll_page(concept))
+        self.inspector_stack.addWidget(self._scroll_page(self._body_page(prop_section)))
+        self.inspector_stack.addWidget(self._scroll_page(self._pipeline_page()))
+        for key, btn in self.inspector_buttons.items():
+            btn.toggled.connect(lambda on, k=key: on and self._show_inspector_tab(k))
+        outer.addWidget(self.inspector_stack, 1)
+
+        # Pinned action bar: Generate is one click away from every tab.
+        bar = QFrame()
+        bar.setObjectName("footer")
+        brow = QHBoxLayout(bar)
+        brow.setContentsMargins(0, 10, 0, 0)
+        brow.setSpacing(8)
+        self.gen_btn = QPushButton("Generate 3D model")
+        self.gen_btn.setObjectName("primary")  # the only solid primary button in the app
+        self.gen_btn.setEnabled(False)
+        self.gen_btn.clicked.connect(self._generate)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self._cancel)
+        brow.addWidget(self.gen_btn, 1)
+        brow.addWidget(self.cancel_btn)
+        outer.addWidget(bar)
+
+        self.inspector_buttons[self.inspector_tab].setChecked(True)
         return w
 
-    def _editor_panel(self) -> QWidget:
-        w = QFrame()
-        w.setObjectName("panel")
-        w.setMinimumWidth(380)
-        outer = QVBoxLayout(w)
-        outer.setContentsMargins(24, 22, 24, 20)
-        outer.setSpacing(8)
-        scroll = QScrollArea()  # the proportions section makes the form taller than a small window
+    @staticmethod
+    def _scroll_page(body: QWidget) -> QWidget:
+        """One tab page in a scroll area, so a tall form never clips on a small window."""
+        scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(body)
+        return scroll
+
+    def _show_inspector_tab(self, key: str) -> None:
+        self.inspector_tab = key
+        self.inspector_stack.setCurrentIndex(next(i for i, (k, _) in enumerate(INSPECTOR_TABS) if k == key))
+
+    def _concept_page(self) -> QWidget:
+        """The assistant (when installed), both prompts and the sheet size choice — everything about *what* to draw."""
         body = QWidget()
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(0, 0, 10, 0)
+        lay.setContentsMargins(0, 0, 8, 0)
         lay.setSpacing(8)
-        scroll.setWidget(body)
-        outer.addWidget(scroll, 1)
-        title = QLabel("Prompts")
-        title.setObjectName("heading")
-        lay.addWidget(title)
-        if not self.llm:
+        if self.llm:
+            chat_body = QWidget()
+            cl = QVBoxLayout(chat_body)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(6)
+            self.llm_status = QLabel("")
+            self.llm_status.setWordWrap(True)
+            self.chat = QTextBrowser()
+            self.chat.setObjectName("flat")
+            self.chat.setOpenLinks(False)
+            self.chat.setMinimumHeight(150)  # a compact log: the tab is about prompts first, chat second
+            self.chat_input = QLineEdit()
+            self.chat_input.setPlaceholderText("Describe a character or request edits...")
+            self.chat_input.returnPressed.connect(self._send_chat)
+            self.chat_input.textChanged.connect(self._refresh_send_btn)
+            self.send_btn = QPushButton("Send")
+            self.send_btn.setObjectName("secondary")  # accent outline: Generate stays the only solid primary button
+            self.send_btn.clicked.connect(self._send_chat)
+            self._refresh_send_btn()  # starts disabled: the input is empty until the user types
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(self.chat_input, 1)
+            row.addWidget(self.send_btn)
+            cl.addWidget(self.llm_status)
+            cl.addWidget(self.chat, 1)
+            cl.addLayout(row)
+            lay.addWidget(make_disclosure("Assistant", chat_body, checked=True))
+            lay.addWidget(chat_body)
+        else:
             hint = QLabel("An example is loaded. Change the character details, then press Generate. "
                           "The parts that control the three-view layout are already included.")
             hint.setObjectName("muted")
@@ -286,15 +348,18 @@ class MainWindow(QMainWindow):
         self.pos_edit.setMinimumHeight(120)
         lay.addWidget(self.pos_edit, 1)
 
-        prop_section = self._proportions_section()  # built first: toggling a sheet size below refreshes its preview
-        # Created before the sheet size buttons are checked (that fires _resolution_changed, which syncs
-        # this combo), but placed inside the Advanced disclosure below: it auto-follows the Sheet size
-        # choice and only overrides it when the user changes it directly.
-        self.wire_combo = QComboBox()
-        for key, label in WIRE_SIZES:
-            self.wire_combo.addItem(label, key)
-        self.wire_combo.setToolTip("The wireframe strip is always the size of the sheet it guides; changing this changes the sheet size.")
-        self.wire_combo.currentIndexChanged.connect(self._wire_combo_changed)  # connected last: it drives the sheet size buttons
+        lay.addWidget(self._caption("What to avoid"))
+        # Created before the sheet size buttons below: toggling a size rewrites the frame size in both prompts.
+        self.neg_edit = QPlainTextEdit(neg)
+        self.neg_edit.setMinimumHeight(90)
+        self.neg_edit.setMaximumHeight(130)
+        lay.addWidget(self.neg_edit)
+        self.neg_note = QLabel("Z-Image-Turbo ignores the negative prompt. Put everything you want in the positive prompt.")
+        self.neg_note.setObjectName("warn")
+        self.neg_note.setWordWrap(True)
+        self.neg_note.setVisible(self.cfg.image_model == "zimage")
+        lay.addWidget(self.neg_note)
+
         lay.addSpacing(6)
         lay.addWidget(self._caption("Sheet size"))
         self.res_group = QButtonGroup(self)
@@ -305,7 +370,6 @@ class MainWindow(QMainWindow):
         self.res_note.setWordWrap(True)
         seg = QHBoxLayout()
         seg.setSpacing(8)
-        self.neg_edit = QPlainTextEdit(neg)  # created before the buttons: toggling a size rewrites both prompts
         for key, (rw, rh) in RESOLUTIONS.items():
             opt = self.res_options[key]
             rb = QPushButton(f"{RESOLUTION_NAME[key]}  \u00b7  {rw} \u00d7 {rh}")
@@ -320,24 +384,37 @@ class MainWindow(QMainWindow):
             rb.toggled.connect(lambda on, k=key: on and self._resolution_changed(k))
         lay.addLayout(seg)
         lay.addWidget(self.res_note)
-        self.res_buttons[self.resolution_key].setChecked(True)
+        self.res_buttons[self.resolution_key].setChecked(True)  # fires _resolution_changed: prompts and wire combo follow
         self._refresh_wire_options()
-        lay.addSpacing(6)
+        if self.llm:
+            self._refresh_llm_status()
+            self._chat_add("Assistant", "Hi! Describe the character you want and I will write the prompts. "
+                                        "Then ask for changes, like \"make her older\" or \"give her a red jacket\".")
+        return body
+
+    def _body_page(self, prop_section: QWidget) -> QWidget:
+        """The rigging tab: the skeleton controls and their presets."""
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 8, 0)
         lay.addWidget(prop_section)
+        lay.addStretch(1)
+        return body
+
+    def _pipeline_page(self) -> QWidget:
+        """The run options: the head-merge pass and the few overrides most runs never touch."""
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 8, 0)
+        lay.setSpacing(8)
+        disclosure, self.merge_box = self._head_merge_section()
+        lay.addWidget(disclosure)
+        lay.addWidget(self.merge_box)
 
         adv = QWidget()
         al = QVBoxLayout(adv)
         al.setContentsMargins(0, 0, 0, 0)
         al.setSpacing(8)
-        al.addWidget(self._caption("What to avoid"))
-        self.neg_edit.setMinimumHeight(90)
-        self.neg_edit.setMaximumHeight(130)
-        al.addWidget(self.neg_edit)
-        self.neg_note = QLabel("Z-Image-Turbo ignores the negative prompt. Put everything you want in the positive prompt.")
-        self.neg_note.setObjectName("warn")
-        self.neg_note.setWordWrap(True)
-        self.neg_note.setVisible(self.cfg.image_model == "zimage")
-        al.addWidget(self.neg_note)
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addWidget(self._caption("Seed"))
@@ -355,26 +432,51 @@ class MainWindow(QMainWindow):
         al.addWidget(self.wire_combo)
         lay.addWidget(make_disclosure("Advanced", adv))
         lay.addWidget(adv)
+        lay.addStretch(1)
+        return body
 
-        outer.addSpacing(6)
-        self.gen_btn = QPushButton("Generate 3D model")
-        self.gen_btn.setObjectName("primary")
-        self.gen_btn.setEnabled(False)
-        self.gen_btn.clicked.connect(self._generate)
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setVisible(False)
-        self.cancel_btn.clicked.connect(self._cancel)
-        brow = QHBoxLayout()
-        brow.setSpacing(8)
-        brow.addWidget(self.gen_btn, 1)
-        brow.addWidget(self.cancel_btn)
-        outer.addLayout(brow)
-        return w
+    def _head_merge_section(self) -> tuple[QPushButton, QWidget]:
+        """The head-merge disclosure and its content, built from the saved settings."""
+        stored = self._stored_proportions()
+        adv = QWidget()
+        al = QVBoxLayout(adv)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(8)
+        self.merge_check = QCheckBox("Merge a high-detail head onto the body")
+        self.merge_check.setToolTip("Runs a second, high-detail head pass and grafts it onto the body mesh. Takes longer.")
+        self.merge_check.setChecked(stored["merge_head"])
+        al.addWidget(self.merge_check)
+        self.mult_caption = self._caption("Head scale multiplier")
+        self.mult_slider = QSlider(Qt.Horizontal)
+        self.mult_slider.setRange(round(MULTIPLIER_RANGE[0] * 100), round(MULTIPLIER_RANGE[1] * 100))
+        self.mult_slider.setValue(round(stored["head_scale_multiplier"] * 100))
+        self.mult_label = QLabel("")
+        self.mult_label.setFixedWidth(72)
+        self.mult_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.mult_slider.valueChanged.connect(self._mult_changed)
+        self._mult_changed()
+        al.addWidget(self.mult_caption)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(self.mult_slider, 1)
+        row.addWidget(self.mult_label)
+        al.addLayout(row)
+        self.backend_caption = self._caption("Merge backend")
+        self.backend_combo = QComboBox()
+        for label, force_python in MERGE_BACKENDS:
+            self.backend_combo.addItem(label, force_python)
+        self.backend_combo.setCurrentIndex(1 if stored["force_python_merge"] else 0)
+        al.addWidget(self.backend_caption)
+        al.addWidget(self.backend_combo)
+        self.merge_check.toggled.connect(self._merge_toggled)
+        self._merge_toggled(self.merge_check.isChecked())
+        return make_disclosure("Head merge (advanced)", adv), adv
 
     def _preview_panel(self) -> QWidget:
-        w = QWidget()
+        w = QFrame()
+        w.setObjectName("card")  # the second elevated card; the stages inside read as recessed viewports
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(12)
         title = QLabel("Preview")
         title.setObjectName("heading")
@@ -600,8 +702,8 @@ class MainWindow(QMainWindow):
         self._set_head(stored["head_count"])
         self.head_slider.valueChanged.connect(self._head_changed)
 
-        # The wireframe resolution combo lives in the editor's Advanced disclosure (see _editor_panel):
-        # it auto-follows the Sheet size choice and only acts as an override when the user changes it.
+        # The wireframe resolution combo is built in _inspector_panel and lives in the Pipeline tab's
+        # Advanced disclosure: it auto-follows the Sheet size choice and only acts as an override.
 
         lay.addWidget(self._caption("Pose preset"))
         self.pose_preset_buttons: dict[str, QPushButton] = {}
@@ -663,41 +765,6 @@ class MainWindow(QMainWindow):
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         lay.addWidget(hint)
-
-        adv = QWidget()
-        al = QVBoxLayout(adv)
-        al.setContentsMargins(0, 0, 0, 0)
-        al.setSpacing(8)
-        self.merge_check = QCheckBox("Merge a high-detail head onto the body")
-        self.merge_check.setToolTip("Runs a second, high-detail head pass and grafts it onto the body mesh. Takes longer.")
-        self.merge_check.setChecked(stored["merge_head"])
-        al.addWidget(self.merge_check)
-        self.mult_caption = self._caption("Head scale multiplier")
-        self.mult_slider = QSlider(Qt.Horizontal)
-        self.mult_slider.setRange(round(MULTIPLIER_RANGE[0] * 100), round(MULTIPLIER_RANGE[1] * 100))
-        self.mult_slider.setValue(round(stored["head_scale_multiplier"] * 100))
-        self.mult_label = QLabel("")
-        self.mult_label.setFixedWidth(72)
-        self.mult_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.mult_slider.valueChanged.connect(self._mult_changed)
-        self._mult_changed()
-        al.addWidget(self.mult_caption)
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        row.addWidget(self.mult_slider, 1)
-        row.addWidget(self.mult_label)
-        al.addLayout(row)
-        self.backend_caption = self._caption("Merge backend")
-        self.backend_combo = QComboBox()
-        for label, force_python in MERGE_BACKENDS:
-            self.backend_combo.addItem(label, force_python)
-        self.backend_combo.setCurrentIndex(1 if stored["force_python_merge"] else 0)
-        al.addWidget(self.backend_caption)
-        al.addWidget(self.backend_combo)
-        self.merge_check.toggled.connect(self._merge_toggled)
-        self._merge_toggled(self.merge_check.isChecked())
-        lay.addWidget(make_disclosure("Head merge (advanced)", adv))
-        lay.addWidget(adv)
         return self.prop_box
 
     def _set_height(self, value: float) -> None:
@@ -1133,7 +1200,8 @@ class MainWindow(QMainWindow):
         for rb in self.res_buttons.values():
             rb.setEnabled(False)
         self.prop_box.setEnabled(False)
-        self.wire_combo.setEnabled(False)  # lives in Advanced now: lock it with the rest of the run controls
+        self.merge_box.setEnabled(False)  # head merge lives in the Pipeline tab now: lock it with the run controls
+        self.wire_combo.setEnabled(False)  # lives in the Pipeline tab's Advanced disclosure: same reason
         merge = self.merge_check.isChecked()
         multiplier = self.mult_slider.value() / 100
         force_python = bool(self.backend_combo.currentData())
@@ -1179,6 +1247,7 @@ class MainWindow(QMainWindow):
         for key, rb in self.res_buttons.items():
             rb.setEnabled(self.res_options[key].enabled)
         self.prop_box.setEnabled(True)
+        self.merge_box.setEnabled(True)
         self.wire_combo.setEnabled(True)
         self.bar.setRange(0, 1000)
         self._show_preview_tab(self.preview_tab)

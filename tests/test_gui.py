@@ -329,6 +329,27 @@ def test_generate_sends_the_chosen_size(app, tmp_path, no_services, monkeypatch)
     win.close()
 
 
+def test_failed_run_releases_the_run_controls_and_the_engine_status(app, tmp_path, no_services, monkeypatch):
+    (tmp_path / "workflows").mkdir()
+    (tmp_path / "workflows" / "text_to_3d_api.json").write_text(assets_path("workflows", "chroma.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("engine exploded")
+
+    monkeypatch.setattr(app_window, "run_pipeline", boom)
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    win._generate()
+    assert "Image engine: generating" in win.svc_label.text()  # the top bar shows the run while it is in flight
+    assert not win.prop_box.isEnabled() and not win.merge_box.isEnabled() and not win.wire_combo.isEnabled()
+    assert wait_for(app, lambda: "Could not finish" in win.result_label.text())
+    # _gen_err goes through _gen_done: the top bar returns to ready and every run-time lock is released
+    assert "Image engine: ready" in win.svc_label.text()
+    assert win.gen_btn.isEnabled() and win.prop_box.isEnabled() and win.merge_box.isEnabled() and win.wire_combo.isEnabled()
+    assert win.cancel_btn.isHidden()
+    win.close()
+
+
 def _drag_joint(win, view, name, nx, ny):
     """Press a handle in the editor and drag it to panel-local (nx, ny), like the mouse would."""
     ed = win.skeleton_view
@@ -353,6 +374,19 @@ def test_proportion_controls_start_at_the_requested_defaults(app, tmp_path, no_s
     assert win.symmetry_check.isChecked() and win.skeleton_view.symmetry
     assert win.tab_buttons["skeleton"].isChecked() and win.preview_stack.currentWidget() is win.skeleton_view.parentWidget()
     assert (win.skeleton.params.height_scale, win.skeleton.params.head_count) == (1.0, 7.5)
+    win.close()
+
+
+def test_inspector_tabs_keep_state_and_the_editor_wiring(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    win.height_spin.setValue(0.9)
+    for tab in ("body", "pipeline", "concept"):  # every page stays alive in the stack: nothing resets on a switch
+        win.inspector_buttons[tab].click()
+        assert win.inspector_tab == tab
+    assert win.height_spin.value() == 0.9 and win.pos_edit.toPlainText() and win.seed_edit.text() == ""
+    assert win.inspector_stack.currentWidget() is win.inspector_stack.widget(0)
+    _drag_joint(win, "front", "l_wrist", 0.80, 0.45)  # the skeleton editor's drag wiring is unaffected by the layout
+    assert win.skeleton.view_points("front")["l_wrist"] == pytest.approx((0.80, 0.45))
     win.close()
 
 
