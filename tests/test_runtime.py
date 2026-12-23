@@ -17,7 +17,8 @@ from pipeline_installer.runtime import merge_head_body as mhb
 from pipeline_installer.runtime import orchestrator as orch
 from pipeline_installer.runtime.llm import LlmClient, LlmError, parse_spec
 from pipeline_installer.runtime.prompts import (
-    BASELINE_NEGATIVE, EXAMPLE_SPEC, CharacterSpec, PoseParams, build_prompts, clean_positive, example_prompts,
+    BASELINE_NEGATIVE, EXAMPLE_SPEC, CharacterSpec, PoseParams, build_prompts, clean_positive, compose_positive,
+    default_rule_state, example_prompts, example_subject, find_conflicts, subject_from_spec,
 )
 from pipeline_installer.updates import diff_manifests
 from pipeline_installer.validate import check_canvas, validate_head_workflow, validate_workflow
@@ -79,6 +80,54 @@ def test_extra_negative_is_appended():
 def test_sdxl_prompt_is_shorter():
     spec = CharacterSpec.from_dict({"description": "a man", "build": "stocky", "outfit": "a red shirt", "hair_color": "black"})
     assert len(build_prompts(spec, "sdxl")[0]) < len(build_prompts(spec, "t5")[0])
+
+
+# -- subject / rule composition --------------------------------------------------
+def test_subject_from_spec_fills_the_character_slots():
+    spec = CharacterSpec.from_dict(EXAMPLE_SPEC)
+    assert subject_from_spec(spec) == example_subject()
+    assert "wearing" in example_subject() and "character turnaround sheet" not in example_subject()
+    assert subject_from_spec(CharacterSpec("", "", "", "")) == ""
+
+
+def test_compose_positive_with_every_rule_on_equals_build_prompts():
+    # The whole point of the split: with the default rule state the composed prompt is the old
+    # full prompt byte for byte, for both prompt styles and either canvas.
+    spec = CharacterSpec.from_dict(EXAMPLE_SPEC)
+    hair = EXAMPLE_SPEC["hair_color"]
+    for style, canvas in (("t5", (1536, 1024)), ("t5", (1152, 768)), ("sdxl", (1152, 768))):
+        composed = compose_positive(example_subject(), default_rule_state(), style, canvas, hair)
+        assert composed == build_prompts(spec, style, canvas)[0]
+
+
+def test_compose_positive_drops_the_clauses_of_disabled_rules():
+    rules = default_rule_state()
+    rules["skin"] = False
+    rules["framing"] = False
+    out = compose_positive(example_subject(), rules, "t5", (1536, 1024), EXAMPLE_SPEC["hair_color"])
+    assert "matte fabric" not in out and "visible skin pores" not in out  # skin rule gone
+    assert "character turnaround sheet" not in out and "1536x1024 frame" not in out  # framing rule gone
+    assert "a woman in her late twenties" in out  # the subject itself is never touched
+    assert "tied up in a tight high bun" in out  # rules still on keep their clauses
+
+
+def test_compose_positive_never_duplicates_boilerplate_already_in_the_subject():
+    # A pasted full prompt (or an assistant write-back) must not make the composed prompt repeat itself.
+    spec = CharacterSpec.from_dict(EXAMPLE_SPEC)
+    pasted = build_prompts(spec, "t5", (1536, 1024))[0]
+    out = compose_positive(pasted, default_rule_state(), "t5", (1536, 1024), EXAMPLE_SPEC["hair_color"])
+    assert out.count("matte fabric") == 1
+    assert out.count("character turnaround sheet") == 1
+    assert out.count("tied up in a tight high bun") == 1
+    assert out.count("flat even shadowless overcast studio lighting") == 1
+
+
+def test_find_conflicts_flags_a_nude_subject_against_the_skin_rule():
+    assert find_conflicts("a fully nude figure", default_rule_state())  # skin rule on: clash reported
+    rules = default_rule_state()
+    rules["skin"] = False
+    assert find_conflicts("a fully nude figure", rules) == []  # rule off: nothing to clash with
+    assert find_conflicts(example_subject(), default_rule_state()) == []  # a normal subject stays quiet
 
 
 # -- LLM client ----------------------------------------------------------------

@@ -16,7 +16,9 @@ from pipeline_installer.gui.wizard import (  # noqa: E402
 )
 from pipeline_installer.manifest import Manifest  # noqa: E402
 from pipeline_installer.paths import assets_path  # noqa: E402
-from pipeline_installer.runtime.prompts import CharacterSpec  # noqa: E402
+from pipeline_installer.runtime.prompts import (  # noqa: E402
+    CharacterSpec, example_prompts, example_subject, subject_from_spec,
+)
 
 
 @pytest.fixture(scope="module")
@@ -141,7 +143,10 @@ def test_app_without_llm_shows_prefilled_prompts(app, tmp_path, no_services):
     win = app_window.MainWindow(make_cfg(tmp_path, False))
     assert wait_for(app, lambda: win.ready)
     assert win.llm is None and not hasattr(win, "chat")
-    assert win.pos_edit.toPlainText().startswith("character turnaround sheet")
+    # The Subject edit holds the character only; the boilerplate lives in the rule chips and is
+    # composed into the prompt at Generate time (every rule on by default).
+    assert win.pos_edit.toPlainText() == example_subject()
+    assert win._composed_positive().startswith("character turnaround sheet")
     assert win.neg_edit.toPlainText().startswith("four figures")
     assert win.gen_btn.isEnabled()
     win.close()
@@ -160,6 +165,58 @@ def test_app_chat_updates_prompts(app, tmp_path, no_services, monkeypatch):
     assert not win.send_btn.isEnabled()  # the send cleared the input, so Send dims again...
     win.chat_input.setText("make her older")
     assert win.send_btn.isEnabled()  # ...and lights up as soon as there is something to send
+    win.close()
+
+
+# -- subject / rule split ------------------------------------------------------------------------
+def test_concept_page_seeds_the_subject_and_keeps_the_rules_collapsed(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    assert win.pos_edit.toPlainText() == example_subject()  # the character only, no boilerplate
+    assert all(win.rule_state.values()) and all(chip.isChecked() for chip in win.rule_chips.values())
+    assert win.rules_body.isHidden()  # collapsed by default: the tab stays tight beside the chat log
+    # ...but a run still gets the full turnaround prompt, byte for byte the old default output.
+    assert win._composed_positive() == example_prompts("t5", win.canvas)[0]
+    win.close()
+
+
+def test_rule_chip_toggles_compose_and_the_conflict_note(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    win.rule_chips["skin"].setChecked(False)  # toggling a chip updates the rule state...
+    assert not win.rule_state["skin"] and "matte fabric" not in win._composed_positive()  # ...and the composed prompt
+    win.pos_edit.setPlainText("a fully nude figure")
+    assert win.conflict_note.isHidden()  # skin rule off: nothing to clash with
+    win.rule_chips["skin"].setChecked(True)
+    assert not win.conflict_note.isHidden() and "matte-fabric" in win.conflict_note.text()  # the WARN_SOFT inline note
+    win.pos_edit.setPlainText(example_subject())
+    assert win.conflict_note.isHidden()  # a normal subject clears the note again; user text is never rewritten
+    win.close()
+
+
+def test_reset_example_restores_the_subject_and_every_rule(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False))
+    assert wait_for(app, lambda: win.ready)
+    win.rule_chips["lighting"].setChecked(False)
+    win.pos_edit.setPlainText("someone else entirely")
+    win._reset_example()  # the Advanced tab's Reset-to-example button
+    assert all(win.rule_state.values()) and all(chip.isChecked() for chip in win.rule_chips.values())
+    assert win.pos_edit.toPlainText() == example_subject()
+    assert win._composed_positive() == example_prompts("t5", win.canvas)[0]
+    win.close()
+
+
+def test_assistant_rewrite_flashes_the_prompt_boxes_then_clears(app, tmp_path, no_services, monkeypatch):
+    spec = CharacterSpec("a tired soldier in his forties", "stocky build", "an olive shirt", "black", "")
+    monkeypatch.setattr(app_window.LlmClient, "extract_spec", lambda self, text, previous=None: spec)
+    win = app_window.MainWindow(make_cfg(tmp_path, True))
+    assert wait_for(app, lambda: win.ready)
+    win.chat_input.setText("a soldier")
+    win._send_chat()
+    assert wait_for(app, lambda: win.spec is not None)
+    assert win.pos_edit.property("flash") is True and win.neg_edit.property("flash") is True  # brief cyan cue...
+    assert wait_for(app, lambda: not win.pos_edit.property("flash"))  # ...self-clearing via QTimer, non-blocking
+    assert win.pos_edit.toPlainText() == subject_from_spec(spec)  # the rewrite landed as subject text, not boilerplate
     win.close()
 
 
@@ -286,17 +343,17 @@ def test_large_is_greyed_out_when_the_card_cannot_take_it(app, tmp_path, no_serv
     assert not win.res_buttons["large"].isEnabled()
     assert "15.9".split(".")[0] in win.res_buttons["large"].toolTip() or "16" in win.res_buttons["large"].toolTip()
     win.res_buttons["large"].click()  # a disabled button cannot be selected
-    assert win.resolution_key == "standard" and "1152x768 frame" in win.pos_edit.toPlainText()
+    assert win.resolution_key == "standard" and "1152x768 frame" in win._composed_positive()
     win.close()
 
 
 def test_large_is_default_on_a_big_card_and_switching_updates_the_prompt(app, tmp_path, no_services):
     win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
     assert win.res_buttons["large"].isEnabled() and win.res_buttons["large"].isChecked()
-    assert "1536x1024 frame" in win.pos_edit.toPlainText()
+    assert "1536x1024 frame" in win._composed_positive()
     win.res_buttons["standard"].setChecked(True)
     assert win.canvas == (1152, 768)
-    assert "1152x768 frame" in win.pos_edit.toPlainText() and "1536x1024 frame" not in win.pos_edit.toPlainText()
+    assert "1152x768 frame" in win._composed_positive() and "1536x1024 frame" not in win._composed_positive()
     win.close()
 
 
@@ -809,7 +866,9 @@ def test_install_and_switch_model_updates_the_app(app, tmp_path, no_services, fa
     assert (cfg.image_model, cfg.variant, cfg.prompt_style) == ("sdxl", "standard", "sdxl")
     assert "sd_xl_base_1.0.safetensors" in fake_downloads
     assert "Stable Diffusion XL" in win.model_btn.text()
-    assert win.pos_edit.toPlainText() == example_prompts("sdxl", win.canvas)[0]
+    # The subject is re-seeded for the new style; with every rule on the composed prompt still
+    # equals the full example prompt byte for byte.
+    assert win._composed_positive() == example_prompts("sdxl", win.canvas)[0]
     assert win.resolution_key == "standard" and not win.res_buttons["large"].isEnabled()  # SDXL cannot do the large sheet
     assert dlg.buttons[("sdxl", "standard")].text() == "In use" and "Done" in dlg.message.text()
     assert json.loads(cfg.workflow_path.read_text(encoding="utf-8"))["21"]["inputs"]["ckpt_name"] == "sd_xl_base_1.0.safetensors"
@@ -824,7 +883,7 @@ def test_install_and_switch_model_updates_the_app(app, tmp_path, no_services, fa
     dlg.buttons[("zimage", "standard")].click()
     assert wait_for(app, lambda: not dlg.busy)
     assert not win.neg_note.isHidden() and win.res_buttons["large"].isEnabled()
-    assert "1152x768 frame" in win.pos_edit.toPlainText()
+    assert "1152x768 frame" in win._composed_positive()
     dlg.close()
     win.close()
 

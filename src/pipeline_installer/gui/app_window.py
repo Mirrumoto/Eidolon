@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QPixmap
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
@@ -25,7 +25,10 @@ from ..manifest import Manifest
 from ..runtime.glb import load_glb
 from ..runtime.llm import LlmClient, LlmError, is_unavailable
 from ..runtime.orchestrator import Cancelled, PipelineError, RunResult, run_pipeline
-from ..runtime.prompts import RESOLUTIONS, CharacterSpec, PoseParams, build_prompts, example_prompts
+from ..runtime.prompts import (
+    EXAMPLE_SPEC, PROMPT_RULES, RESOLUTIONS, CharacterSpec, PoseParams, build_prompts, compose_positive,
+    default_rule_state, example_prompts, example_subject, find_conflicts, subject_from_spec,
+)
 from ..runtime.progress import Snapshot
 from ..runtime.services import ServiceManager
 from ..runtime.skeleton import KIBBE, POSE_PRESETS, Skeleton, SkeletonError, frame_params, measurements, write_wireframe
@@ -107,6 +110,11 @@ class MainWindow(QMainWindow):
         self.skeleton_view.hovered.connect(self._skeleton_hover)
         self.llm_state = "starting" if self.llm else "off"  # starting | ready | failed
         self.comfy_state = "starting"
+        # Subject / rule split: the prompt sent for a run is composed from the Subject edit plus the
+        # enabled boilerplate rules. Rule state is session-only (never written to install.json).
+        self.rule_state = default_rule_state()
+        self._hair_color = EXAMPLE_SPEC["hair_color"]  # colours the hair rule until a spec or a hand edit says otherwise
+        self._seeding_subject = False  # True while code (not the user) rewrites the Subject edit
         self.chat_queue: list[str] = []
         self.chat_busy = False
         self._inflight: Optional[tuple[str, int]] = None
@@ -341,16 +349,45 @@ class MainWindow(QMainWindow):
             hint.setObjectName("muted")
             hint.setWordWrap(True)
             lay.addWidget(hint)
-        pos, neg = example_prompts(self.cfg.prompt_style, self.canvas)
         lay.addSpacing(4)
-        lay.addWidget(self._caption("What to draw"))
-        self.pos_edit = QPlainTextEdit(pos)
+        lay.addWidget(self._caption("Subject"))
+        # The Subject holds the character only; the turnaround boilerplate lives in the rule chips below
+        # and is composed into the prompt at Generate time. Capped height + internal scroll: a long
+        # description never pushes the rest of the tab around.
+        self.pos_edit = QPlainTextEdit()
         self.pos_edit.setMinimumHeight(120)
-        lay.addWidget(self.pos_edit, 1)
+        self.pos_edit.setMaximumHeight(180)
+        lay.addWidget(self.pos_edit)
+        self.pos_edit.textChanged.connect(self._subject_edited)
+
+        # Sheet & style rules: collapsed by default so the tab stays tight beside the 150 px chat log.
+        rules_body = self.rules_body = QWidget()
+        rl = QVBoxLayout(rules_body)
+        rl.setContentsMargins(0, 2, 0, 0)
+        rl.setSpacing(6)
+        self.rule_chips: dict[str, QPushButton] = {}
+        for rule in PROMPT_RULES:
+            chip = QPushButton(rule.label)
+            chip.setObjectName("seg")
+            chip.setCheckable(True)
+            chip.setChecked(self.rule_state[rule.key])
+            chip.setToolTip(rule.hint)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.toggled.connect(lambda on, k=rule.key: self._rule_toggled(k, on))
+            self.rule_chips[rule.key] = chip
+            rl.addWidget(chip)
+        lay.addWidget(make_disclosure("Sheet & style rules", rules_body))
+        lay.addWidget(rules_body)
+
+        self.conflict_note = QLabel("")
+        self.conflict_note.setTextFormat(Qt.RichText)
+        self.conflict_note.setWordWrap(True)
+        self.conflict_note.setVisible(False)
+        lay.addWidget(self.conflict_note)
 
         lay.addWidget(self._caption("What to avoid"))
         # Created before the sheet size buttons below: toggling a size rewrites the frame size in both prompts.
-        self.neg_edit = QPlainTextEdit(neg)
+        self.neg_edit = QPlainTextEdit()
         self.neg_edit.setMinimumHeight(90)
         self.neg_edit.setMaximumHeight(130)
         lay.addWidget(self.neg_edit)
@@ -359,6 +396,7 @@ class MainWindow(QMainWindow):
         self.neg_note.setWordWrap(True)
         self.neg_note.setVisible(self.cfg.image_model == "zimage")
         lay.addWidget(self.neg_note)
+        self._seed_prompts(None)  # example subject + baseline negative; rules keep their default state
 
         lay.addSpacing(6)
         lay.addWidget(self._caption("Sheet size"))
@@ -618,6 +656,69 @@ class MainWindow(QMainWindow):
         if opt.warn and opt.note:
             line += f" &nbsp;&middot;&nbsp; <span style='color:{WARN_SOFT}'>{html.escape(opt.note)}</span>"
         self.res_note.setText(line)
+
+    # -- subject / rules -------------------------------------------------------
+    def _seed_prompts(self, spec: Optional[CharacterSpec]) -> None:
+        """Fill Subject and negative from a spec (or the bundled example when ``spec`` is None).
+
+        The rule chips keep their state: they are the user's standing choices about the boilerplate,
+        not part of any saved config. Programmatic writes set ``_seeding_subject`` so the hand-edit
+        guard in ``_subject_edited`` does not mistake them for the user typing.
+        """
+        self._seeding_subject = True
+        try:
+            if spec is None:
+                self.pos_edit.setPlainText(example_subject())
+                self._hair_color = EXAMPLE_SPEC["hair_color"]
+                neg = example_prompts(self.cfg.prompt_style, self.canvas)[1]
+            else:
+                self.pos_edit.setPlainText(subject_from_spec(spec))
+                self._hair_color = spec.hair_color
+                neg = build_prompts(spec, self.cfg.prompt_style, self.canvas)[1]
+            self.neg_edit.setPlainText(neg)
+        finally:
+            self._seeding_subject = False
+        self._refresh_conflict_note()
+
+    def _subject_edited(self, _text: str = "") -> None:
+        if self._seeding_subject:
+            return
+        # A hand-written subject speaks for itself: drop the stale hair colour so the hair rule falls
+        # back to colourless wording instead of fighting what the user typed. Never rewrites the text.
+        self._hair_color = ""
+        self._refresh_conflict_note()
+
+    def _rule_toggled(self, key: str, on: bool) -> None:
+        self.rule_state[key] = on
+        self._refresh_conflict_note()
+
+    def _refresh_conflict_note(self) -> None:
+        conflicts = find_conflicts(self.pos_edit.toPlainText(), self.rule_state)
+        if conflicts:
+            self.conflict_note.setText(
+                "<span style='color:" + WARN_SOFT + "'>Subject clashes with a rule: "
+                + html.escape(conflicts[0][1]) + "</span>")
+        self.conflict_note.setVisible(bool(conflicts))
+
+    def _flash_edit(self, widget: QPlainTextEdit) -> None:
+        """Brief cyan border when the assistant rewrites a prompt box; non-blocking, self-clearing."""
+        token = object()  # overlapping flashes: only the newest one owns the cue and clears it
+        widget.setProperty("flash_token", token)
+        widget.setProperty("flash", True)
+        repolish(widget)
+
+        def clear() -> None:
+            if widget.property("flash_token") is token:
+                widget.setProperty("flash", False)
+                repolish(widget)
+
+        QTimer.singleShot(900, clear)
+
+    def _composed_positive(self) -> str:
+        """The positive prompt for a run: Subject + enabled rules (byte-identical to the old full
+        prompt while every rule is on and the subject is untouched)."""
+        return compose_positive(self.pos_edit.toPlainText(), self.rule_state,
+                                self.cfg.prompt_style, self.canvas, self._hair_color)
 
     # -- proportions & skeleton -----------------------------------------------
     def _stored_proportions(self) -> dict[str, Any]:
@@ -991,10 +1092,17 @@ class MainWindow(QMainWindow):
         self.resolution_key = key
         self.canvas = RESOLUTIONS[key]
         new_w, new_h = self.canvas
-        for edit in (self.pos_edit, self.neg_edit):  # keep the frame size in the prompt text in step
-            text = edit.toPlainText()
-            if f"{old_w}x{old_h} frame" in text:
-                edit.setPlainText(text.replace(f"{old_w}x{old_h} frame", f"{new_w}x{new_h} frame"))
+        # A pasted full prompt in the Subject keeps its frame size in step; the flag stops this programmatic
+        # rewrite from being mistaken for a hand edit (which would drop the hair colour hint). The composed
+        # prompt picks the new canvas up at Generate time either way.
+        self._seeding_subject = True
+        try:
+            for edit in (self.pos_edit, self.neg_edit):
+                text = edit.toPlainText()
+                if f"{old_w}x{old_h} frame" in text:
+                    edit.setPlainText(text.replace(f"{old_w}x{old_h} frame", f"{new_w}x{new_h} frame"))
+        finally:
+            self._seeding_subject = False
         self._refresh_res_note()
         self._sync_wire_combo()
         self.skeleton_view.export_size = self.canvas
@@ -1013,9 +1121,7 @@ class MainWindow(QMainWindow):
         """The install config and workflow file already describe the new model; bring the screen in line."""
         old_style, self.shown_style = self.shown_style, self.cfg.prompt_style
         if self.shown_style != old_style:  # each model family is prompted differently
-            pos, neg = build_prompts(self.spec, self.cfg.prompt_style, self.canvas) if self.spec else example_prompts(self.cfg.prompt_style, self.canvas)
-            self.pos_edit.setPlainText(pos)
-            self.neg_edit.setPlainText(neg)
+            self._seed_prompts(self.spec)  # subject + negative re-seeded for the new style; rules keep their state
         self.workflow = json.loads(self.cfg.workflow_path.read_text(encoding="utf-8"))
         self.res_options = self._resolution_options()
         for key, rb in self.res_buttons.items():
@@ -1126,9 +1232,11 @@ class MainWindow(QMainWindow):
         self._inflight = None
         self.spec = spec
         self._load_pose(spec.pose_params)
-        pos, neg = build_prompts(spec, self.cfg.prompt_style, self.canvas)
-        self.pos_edit.setPlainText(pos)
-        self.neg_edit.setPlainText(neg)
+        # The assistant's rewrite lands as Subject text + the standing rule chips, never as raw boilerplate:
+        # with every rule on the composed prompt still equals build_prompts(spec) byte for byte.
+        self._seed_prompts(spec)
+        self._flash_edit(self.pos_edit)
+        self._flash_edit(self.neg_edit)
         self._chat_add("Assistant",
                        f"<i>{spec.description}</i><br>Build: {spec.build}<br>Outfit: {spec.outfit}"
                        + (f"<br>Hair: {spec.hair_color}" if spec.hair_color else "")
@@ -1157,13 +1265,17 @@ class MainWindow(QMainWindow):
 
     # -- generate -------------------------------------------------------------
     def _reset_example(self) -> None:
-        pos, neg = example_prompts(self.cfg.prompt_style, self.canvas)
-        self.pos_edit.setPlainText(pos)
-        self.neg_edit.setPlainText(neg)
+        self._seed_prompts(None)  # example subject + baseline negative; the rule chips are reset below
         self.spec = None
+        for key, chip in self.rule_chips.items():  # a full reset also restores every boilerplate rule
+            self.rule_state[key] = True
+            chip.setChecked(True)
+        self._refresh_conflict_note()
 
     def _generate(self) -> None:
-        pos, neg = self.pos_edit.toPlainText().strip(), self.neg_edit.toPlainText().strip()
+        # The Subject edit and the negative box are what the user typed; the run gets the composed
+        # prompt (subject + enabled boilerplate rules). With every rule on this equals the old text.
+        pos, neg = self._composed_positive().strip(), self.neg_edit.toPlainText().strip()
         if not pos:
             QMessageBox.information(self, APP_TITLE, "The positive prompt is empty.")
             return

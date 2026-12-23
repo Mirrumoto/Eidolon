@@ -116,6 +116,7 @@ QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QDoubleSpinBox {
     selection-background-color: #2D6B75; selection-color: $text;
 }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus { border: 1px solid $accent; }
+QPlainTextEdit[flash="true"] { border: 1px solid $accent; background: $accent_tint; }  /* the assistant just rewrote this box */
 QDoubleSpinBox:disabled { color: $disabled; }
 QSlider::groove:horizontal { height: 4px; background: $border; border-radius: 2px; }
 QSlider::sub-page:horizontal { background: $accent; border-radius: 2px; }
