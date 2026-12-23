@@ -15,7 +15,7 @@ from pipeline_installer.paths import assets_path
 from pipeline_installer.runtime import headcrop
 from pipeline_installer.runtime import merge_head_body as mhb
 from pipeline_installer.runtime import orchestrator as orch
-from pipeline_installer.runtime.llm import LlmClient, LlmError, parse_spec
+from pipeline_installer.runtime.llm import LlmClient, LlmError, LlmHttpError, is_unavailable, parse_spec
 from pipeline_installer.runtime.prompts import (
     BASELINE_NEGATIVE, EXAMPLE_SPEC, CharacterSpec, PoseParams, build_prompts, clean_positive, compose_positive,
     default_rule_state, example_prompts, example_subject, find_conflicts, subject_from_spec,
@@ -224,6 +224,56 @@ def test_extract_spec_fails_loudly_after_two_bad_answers(fake_llm):
     FakeLlm.replies = ["no json here", "still no json"]
     with pytest.raises(LlmError, match="expected fields"):
         LlmClient(fake_llm).extract_spec("make a woman")
+
+
+def _error_server(status: int, body: bytes) -> HTTPServer:
+    """A local server that answers every POST with the given status and raw body."""
+
+    class ErrorLlm(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), ErrorLlm)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_http_error_carries_status_and_body_snippet():
+    server = _error_server(500, b'{"error": "model overloaded"}')
+    try:
+        with pytest.raises(LlmError) as info:
+            LlmClient(f"http://127.0.0.1:{server.server_port}").extract_spec("make a woman")
+        assert isinstance(info.value, LlmHttpError) and info.value.status == 500
+        assert "HTTP 500" in str(info.value) and "model overloaded" in str(info.value)
+        assert not is_unavailable(str(info.value))  # a rejected request must never trigger the restart loop
+    finally:
+        server.shutdown()
+
+
+def test_http_error_tolerates_empty_and_binary_bodies():
+    for status, body in ((400, b""), (422, b"\x00\xff binary junk"), (503, b"x" * 5000)):
+        server = _error_server(status, body)
+        try:
+            with pytest.raises(LlmError) as info:
+                LlmClient(f"http://127.0.0.1:{server.server_port}").extract_spec("make a woman")
+            assert f"HTTP {status}" in str(info.value) and not is_unavailable(str(info.value))
+            assert len(str(info.value)) < 400  # the body snippet stays capped, never floods the chat log
+        finally:
+            server.shutdown()
+
+
+def test_is_unavailable_stays_strict_for_connection_failures():
+    assert is_unavailable("The language model did not respond: connection refused")
+    assert not is_unavailable("HTTP 400 from the language model: prompt too long")
+    assert not is_unavailable("HTTP 500 from the language model")
 
 
 # -- dynamic OpenPose wireframe + head crops ----------------------------------------------

@@ -6,6 +6,7 @@ import time
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import pytest  # noqa: E402
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from pipeline_installer.config import GpuChoice, InstallConfig, LlmConfig  # noqa: E402
@@ -273,7 +274,7 @@ def test_first_message_is_queued_until_assistant_is_ready(app, tmp_path, slow_ll
     win = app_window.MainWindow(make_cfg(tmp_path, True))
     win.chat_input.setText("a tired soldier")
     win._send_chat()
-    assert win.chat_queue == ["a tired soldier"] and not calls and win.spec is None
+    assert win.chat_queue == [("a tired soldier", 0)] and not calls and win.spec is None
     assert "still starting up" in win.chat.toPlainText() and "Could not" not in win.chat.toPlainText()
 
     gate.set()
@@ -334,6 +335,90 @@ def test_lost_connection_restarts_and_retries_once(app, tmp_path, no_services, m
     assert attempts == ["soldier", "soldier"] and len(starts) == 2
     assert "Restarting" in win.chat.toPlainText()
     win.close()
+
+
+def test_unavailable_llm_retries_exactly_once_then_stops(app, tmp_path, no_services, monkeypatch):
+    """A persistently dead server must not loop: one restart, one retry, then a visible final failure."""
+    from pipeline_installer.runtime.llm import LlmError
+
+    attempts, starts = [], []
+    monkeypatch.setattr(app_window.ServiceManager, "start_llm", lambda self, timeout=0: (starts.append(1), None)[1])
+
+    def dead(self, text, previous=None):
+        attempts.append(text)
+        raise LlmError("The language model did not respond: connection refused")
+
+    monkeypatch.setattr(app_window.LlmClient, "extract_spec", dead)
+    win = app_window.MainWindow(make_cfg(tmp_path, True))
+    assert wait_for(app, lambda: win.llm_state == "ready")
+    win.chat_input.setText("soldier")
+    win._send_chat()
+    # launch + one restart from the connection error; first attempt fails, retry fails, loop must stop there.
+    assert wait_for(app, lambda: win.llm_state == "failed")
+    assert attempts == ["soldier", "soldier"]  # exactly one retry, never more
+    assert len(starts) == 2
+    assert "connection refused" in win.chat.toPlainText()  # the real error detail is shown, not swallowed
+    assert (tmp_path / "logs" / "llm.log").is_file() and "connection refused" in (tmp_path / "logs" / "llm.log").read_text(encoding="utf-8")
+    win.close()
+
+
+def test_http_error_does_not_restart_server_and_shows_status(app, tmp_path, monkeypatch):
+    """4xx/5xx from /v1/chat/completions is a rejected request or a broken model, never a restart trigger."""
+    from pipeline_installer.runtime.llm import LlmHttpError
+
+    starts = []
+    monkeypatch.setattr(app_window.ServiceManager, "start_comfy", lambda self, timeout=0: None)
+    monkeypatch.setattr(app_window.ServiceManager, "start_llm", lambda self, timeout=0: (starts.append(1), None)[1])
+    monkeypatch.setattr(app_window.ServiceManager, "stop_all", lambda self: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: None)
+
+    def bad_request(self, text, previous=None):
+        raise LlmHttpError(400, "prompt too long")
+
+    monkeypatch.setattr(app_window.LlmClient, "extract_spec", bad_request)
+    win = app_window.MainWindow(make_cfg(tmp_path, True))
+    assert wait_for(app, lambda: win.llm_state == "ready")
+    win.chat_input.setText("soldier")
+    win._send_chat()
+    assert wait_for(app, lambda: "HTTP 400" in win.chat.toPlainText())
+    assert len(starts) == 1 and win.llm_state == "ready"  # the server answered: no restart, dot stays truthful
+
+    def server_error(self, text, previous=None):
+        raise LlmHttpError(500, "internal error")
+
+    monkeypatch.setattr(app_window.LlmClient, "extract_spec", server_error)
+    win2 = app_window.MainWindow(make_cfg(tmp_path, True))
+    assert wait_for(app, lambda: win2.llm_state == "ready")
+    win2.chat_input.setText("soldier")
+    win2._send_chat()
+    assert wait_for(app, lambda: win2.llm_state == "failed")  # a 5xx is the server's own failure: not green
+    assert "HTTP 500" in win2.chat.toPlainText() and "internal error" in win2.chat.toPlainText()
+    assert len(starts) == 2  # two launches, zero restarts
+    win.close()
+    win2.close()
+
+
+def test_llm_status_repolishes_only_on_change_and_chat_box_is_capped(app, tmp_path, no_services, monkeypatch):
+    polished = []
+    monkeypatch.setattr(app_window, "repolish", lambda widget: polished.append(widget.objectName()))
+    win = app_window.MainWindow(make_cfg(tmp_path, True))
+    assert wait_for(app, lambda: win.llm_state == "ready")
+    before = len(polished)
+    win._refresh_llm_status()  # same state again: no style change, so no redundant unpolish/polish
+    assert len(polished) == before
+    win.llm_state = "starting"
+    win._refresh_llm_status()
+    assert polished[-1] == "warn"  # a real change still repolishes
+    win.close()
+
+    win2 = app_window.MainWindow(make_cfg(tmp_path, True))
+    assert wait_for(app, lambda: win2.llm_state == "ready")
+    # Capped and no horizontal scrollbar: appending messages scrolls inside the box instead of
+    # growing the tab page and toggling scrollbars (the layout jitter).
+    assert 0 < win2.chat.minimumHeight() <= win2.chat.maximumHeight()
+    assert win2.chat.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+    win.close()
+    win2.close()
 
 
 # -- resolution choice ------------------------------------------------------------------------------

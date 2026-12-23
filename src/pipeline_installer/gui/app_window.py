@@ -5,6 +5,7 @@ import html
 import json
 import os
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -23,7 +24,7 @@ from ..config import InstallConfig
 from ..hardware import detect_hardware
 from ..manifest import Manifest
 from ..runtime.glb import load_glb
-from ..runtime.llm import LlmClient, LlmError, is_unavailable
+from ..runtime.llm import LlmClient, LlmError, is_server_error, is_unavailable
 from ..runtime.orchestrator import Cancelled, PipelineError, RunResult, run_pipeline
 from ..runtime.prompts import (
     EXAMPLE_SPEC, PROMPT_RULES, RESOLUTIONS, CharacterSpec, PoseParams, build_prompts, compose_positive,
@@ -115,10 +116,15 @@ class MainWindow(QMainWindow):
         self.rule_state = default_rule_state()
         self._hair_color = EXAMPLE_SPEC["hair_color"]  # colours the hair rule until a spec or a hand edit says otherwise
         self._seeding_subject = False  # True while code (not the user) rewrites the Subject edit
-        self.chat_queue: list[str] = []
+        self.chat_queue: list[tuple[str, int]] = []  # queued messages as (text, attempts) so the retry-once cap survives restarts
         self.chat_busy = False
         self._inflight: Optional[tuple[str, int]] = None
         self._told_waiting = False
+        # While the assistant is in a chat-failed state, poll /health in the background so the status dot
+        # clears by itself once the server answers again (never while a run is in flight).
+        self._llm_recheck = QTimer(self)
+        self._llm_recheck.setInterval(15000)
+        self._llm_recheck.timeout.connect(self._recheck_llm)
         self.workflow: dict = json.loads(cfg.workflow_path.read_text(encoding="utf-8")) if cfg.workflow_path.is_file() else {}
         self.canvas = RESOLUTIONS[self.resolution_key]
         self.setWindowTitle(APP_TITLE)
@@ -182,6 +188,9 @@ class MainWindow(QMainWindow):
         self.svc_label = QLabel("")
         self.svc_label.setTextFormat(Qt.RichText)
         self.svc_label.setObjectName("muted")
+        # Reserved width for the longest state pair ("Image engine: generating  Assistant: starting"):
+        # swapping states must not shove the model button and menu sideways.
+        self.svc_label.setMinimumWidth(310)
         self.model_btn = QPushButton(self._model_button_text())
         self.model_btn.setObjectName("ghost")
         self.model_btn.setToolTip("Install other image models and switch between them")
@@ -326,6 +335,10 @@ class MainWindow(QMainWindow):
             self.chat.setObjectName("flat")
             self.chat.setOpenLinks(False)
             self.chat.setMinimumHeight(150)  # a compact log: the tab is about prompts first, chat second
+            # Capped so appended messages scroll inside the box instead of growing the tab page and
+            # toggling its scrollbar (which rewraps everything below: the visible jitter).
+            self.chat.setMaximumHeight(220)
+            self.chat.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             self.chat_input = QLineEdit()
             self.chat_input.setPlaceholderText("Describe a character or request edits...")
             self.chat_input.returnPressed.connect(self._send_chat)
@@ -1167,6 +1180,7 @@ class MainWindow(QMainWindow):
     def _llm_ready(self, _r: Any) -> None:
         self.llm_state = "ready"
         self._told_waiting = False
+        self._llm_recheck.stop()
         self._update_service_label()
         self._refresh_llm_status()
         self._pump_chat()
@@ -1174,23 +1188,32 @@ class MainWindow(QMainWindow):
     def _llm_failed(self, msg: str) -> None:
         self.llm_state = "failed"
         self.chat_queue.clear()
+        self._llm_recheck.stop()
         self._update_service_label()
         self._refresh_llm_status()
         self._chat_add("Assistant", f"<span style='color:{ERR}'>I could not start: {msg}</span><br>"
                                     "You can still edit the prompts and press Generate. Restart Eidolon to try the assistant again.")
 
     def _refresh_llm_status(self) -> None:
+        # One line each: the label sits above the chat log, so a state swap that rewraps to two lines
+        # would bounce every control below it. The full guidance lives in the tooltip instead.
         if self.llm_state == "starting":
-            text, name = "Assistant is starting up. This can take up to a minute. You can type now and I will answer when ready.", "warn"
+            text = "Assistant is starting up\u2026"
+            tip = "This can take up to a minute. You can type now and I will answer when ready."
+            name = "warn"
         elif self.llm_state == "failed":
-            text, name = "Assistant unavailable. Use the prompt boxes instead.", "bad"
+            text = "Assistant unavailable."
+            tip = "Use the prompt boxes instead."
+            name = "bad"
         elif self.chat_busy:
-            text, name = "Assistant is thinking...", "muted"
+            text, tip, name = "Assistant is thinking...", "", "muted"
         else:
-            text, name = "Assistant ready.", "good"
+            text, tip, name = "Assistant ready.", "", "good"
         self.llm_status.setText(text)
-        self.llm_status.setObjectName(name)
-        repolish(self.llm_status)
+        self.llm_status.setToolTip(tip)
+        if self.llm_status.objectName() != name:  # repolish only on a real style change, never redundantly
+            self.llm_status.setObjectName(name)
+            repolish(self.llm_status)
 
     # -- chat -----------------------------------------------------------------
     def _refresh_send_btn(self, _text: str = "") -> None:
@@ -1205,7 +1228,7 @@ class MainWindow(QMainWindow):
         if self.llm_state == "failed":
             self._chat_add("Assistant", "I am not available right now. Please edit the prompts instead.")
             return
-        self.chat_queue.append(text)
+        self.chat_queue.append((text, 0))
         if self.llm_state == "starting" and not self._told_waiting:
             self._told_waiting = True
             self._chat_add("Assistant", "<i>I am still starting up. I will answer your message as soon as I am ready.</i>")
@@ -1218,7 +1241,7 @@ class MainWindow(QMainWindow):
         if retry is not None:
             text, attempts = retry
         elif self.chat_queue:
-            text, attempts = self.chat_queue.pop(0), 0
+            text, attempts = self.chat_queue.pop(0)  # (text, attempts): the retry cap survives restarts
         else:
             return
         self.chat_busy = True
@@ -1251,15 +1274,61 @@ class MainWindow(QMainWindow):
         inflight, self._inflight = self._inflight, None
         if is_unavailable(msg) and inflight is not None and inflight[1] < 1:
             # The server is not answering (still loading, or it stopped): restart it and retry the message once.
+            # The attempts counter rides along in the queue so a persistently dead server cannot loop forever.
             self.llm_state = "starting"
             self._told_waiting = True
             self._update_service_label()
             self._refresh_llm_status()
             self._chat_add("Assistant", "<i>I lost my connection. Restarting, then I will answer.</i>")
-            self.chat_queue.insert(0, inflight[0])
+            self.chat_queue.insert(0, (inflight[0], inflight[1] + 1))
             self._run_async(self._start_llm, self._llm_ready, self._llm_failed)
             return
-        self._chat_add("Assistant", f"<span style='color:{ERR}'>{msg}</span>")
+        # Final failure: never loop, never swallow the real error. HTTP 4xx/5xx responses are shown as-is
+        # and never restart the server; only true connection failures and 5xx leave the "ready" state.
+        self._log_chat_error(msg)
+        broken = is_unavailable(msg) or is_server_error(msg)
+        if inflight is not None and broken:
+            self.chat_queue.insert(0, inflight)  # kept for when the assistant recovers; its retry is already spent
+        summary = msg if len(msg) <= 280 else msg[:280].rstrip() + "\u2026"
+        self._chat_add("Assistant", f"<span style='color:{ERR}'>{html.escape(summary)}</span>")
+        if broken:
+            # The assistant cannot serve chat right now: the top-bar dot must stop claiming "ready".
+            self.llm_state = "failed"
+            self._update_service_label()
+            self._refresh_llm_status()
+            self._schedule_llm_recheck()
+        else:
+            # 4xx: the server answered, only this request was rejected. Stay usable and keep pumping.
+            self._refresh_llm_status()
+        self._pump_chat()
+
+    def _log_chat_error(self, msg: str) -> None:
+        """Keep the full error text on disk (logs\\llm.log); the chat log only shows a truncated summary."""
+        try:
+            self.cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(self.cfg.logs_dir / "llm.log", "a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] chat error: {msg}\n")
+        except OSError:
+            pass  # logging must never break the chat flow
+
+    def _schedule_llm_recheck(self) -> None:
+        if self.llm and not self._llm_recheck.isActive():
+            self._llm_recheck.start()
+
+    def _recheck_llm(self) -> None:
+        """Background /health poll while the assistant is in a chat-failed state (never blocks the UI)."""
+        if self.llm_state != "failed":
+            self._llm_recheck.stop()
+            return
+        self._run_async(lambda: self.services.llm_running(), self._llm_recheck_ok, lambda _msg: None)
+
+    def _llm_recheck_ok(self, running: bool) -> None:
+        if not running or self.llm_state != "failed":
+            return
+        self._llm_recheck.stop()
+        self.llm_state = "ready"  # healthy again: clear the dot and answer whatever is still queued
+        self._update_service_label()
         self._refresh_llm_status()
         self._pump_chat()
 
@@ -1426,6 +1495,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.cancel.set()
+        self._llm_recheck.stop()
         self.services.stop_all()
         event.accept()
 

@@ -55,12 +55,40 @@ class LlmError(RuntimeError):
     pass
 
 
+class LlmHttpError(LlmError):
+    """The server answered with an HTTP error status (4xx/5xx): the request was rejected or the model failed.
+    Distinct from a connection failure on purpose, so a bad request never triggers the GUI restart loop."""
+
+    def __init__(self, status: int, detail: str = ""):
+        super().__init__(f"HTTP {status} from the language model" + (f": {detail}" if detail else ""))
+        self.status = status
+
+
 UNAVAILABLE = "The language model did not respond"
+
+# 5xx means the server itself failed: broken, but still worth surfacing as a failure state.
+_SERVER_ERROR_PREFIX = "HTTP 5"
 
 
 def is_unavailable(message: str) -> bool:
-    """True for errors caused by the server being down or not ready, not by a bad answer."""
+    """True only for true connection/timeout failures (server down or not answering yet), never for an
+    HTTP error response: a 4xx/5xx must not be read as "restart the server and retry"."""
     return message.startswith(UNAVAILABLE)
+
+
+def is_server_error(message: str) -> bool:
+    """True for HTTP 5xx responses from the language server (its own failure, not an unreachable server)."""
+    return message.startswith(_SERVER_ERROR_PREFIX)
+
+
+def _http_detail(exc: "urllib.error.HTTPError", limit: int = 200) -> str:
+    """A capped plain-text snippet of an HTTP error body; never raises on empty or binary content."""
+    try:
+        raw = exc.read(limit)
+    except Exception:  # a closed or broken error stream must not mask the HTTP status itself
+        return ""
+    text = " ".join(raw.decode("utf-8", errors="replace").split())
+    return text[:limit] + ("\u2026" if len(text) > limit else "")
 
 
 class LlmClient:
@@ -99,6 +127,8 @@ class LlmClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:  # before URLError: HTTPError is a subclass of it
+            raise LlmHttpError(exc.code, _http_detail(exc)) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise LlmError(f"{UNAVAILABLE}: {exc}") from exc
         return body["choices"][0]["message"]["content"]
