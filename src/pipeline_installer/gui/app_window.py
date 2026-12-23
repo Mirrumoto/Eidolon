@@ -34,7 +34,7 @@ from ..vram import best_resolution, resolution_options
 from .model_dialog import ModelDialog
 from .model_view import ModelView
 from .skeleton_editor import SkeletonEditor
-from .styles import ACCENT, ELEV, ERR, FAINT, MUTED, OK, TEXT, WARN, apply_theme, apply_window_chrome, repolish
+from .styles import ACCENT, DISABLED, ELEV, ERR, FAINT, MUTED, OK, TEXT, WARN_SOFT, apply_theme, apply_window_chrome, repolish
 from .widgets import ImageView, make_disclosure
 
 APP_TITLE = "Eidolon"
@@ -43,7 +43,7 @@ RESOLUTION_TEXT = {
     "standard": "Faster, uses less video memory.",
     "large": "More detail, needs more video memory.",
 }
-STATE_COLOR = {"ready": OK, "starting": ACCENT, "failed": ERR, "off": MUTED}
+STATE_COLOR = {"ready": OK, "generating": ACCENT, "starting": ACCENT, "failed": ERR, "off": MUTED}
 
 # Taller than 1.05 would run off the 1024 px wireframe canvas, which generate_openpose_3view.py rejects.
 HEIGHT_RANGE = (0.75, 1.05)
@@ -51,7 +51,7 @@ HEAD_RANGE = (4.0, 9.0)
 HEAD_STEPS_PER_UNIT = 2  # the head count slider moves in half heads
 HEAD_PRESETS = (("Compact", 6.5), ("Realistic", 7.5), ("Heroic", 8.5))
 MULTIPLIER_RANGE = (0.85, 1.30)
-WIRE_SIZES = (("large", "1536x1024 (default)"), ("standard", "1152x768"))
+WIRE_SIZES = (("large", "1536 \u00d7 1024 (default)"), ("standard", "1152 \u00d7 768"))  # same " w × h " format as the sheet size buttons
 MERGE_BACKENDS = (("Auto (Blender if found)", False), ("Pure Python", True))
 PROPORTION_DEFAULTS = {"height_scale": 1.0, "head_count": 7.5, "head_scale_multiplier": 1.15}
 JOINT_READOUT_HINT = "Hover a handle to see its values; drag to reshape."
@@ -232,11 +232,13 @@ class MainWindow(QMainWindow):
         self.chat.setObjectName("flat")
         self.chat.setOpenLinks(False)
         self.chat_input = QLineEdit()
-        self.chat_input.setPlaceholderText("A tired soldier in his forties with a short beard...")
+        self.chat_input.setPlaceholderText("Describe a character or request edits...")
         self.chat_input.returnPressed.connect(self._send_chat)
+        self.chat_input.textChanged.connect(self._refresh_send_btn)
         self.send_btn = QPushButton("Send")
-        self.send_btn.setObjectName("primary")
+        self.send_btn.setObjectName("secondary")  # accent outline: Generate stays the only solid primary button
         self.send_btn.clicked.connect(self._send_chat)
+        self._refresh_send_btn()  # starts disabled: the input is empty until the user types
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addWidget(self.chat_input, 1)
@@ -285,6 +287,14 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.pos_edit, 1)
 
         prop_section = self._proportions_section()  # built first: toggling a sheet size below refreshes its preview
+        # Created before the sheet size buttons are checked (that fires _resolution_changed, which syncs
+        # this combo), but placed inside the Advanced disclosure below: it auto-follows the Sheet size
+        # choice and only overrides it when the user changes it directly.
+        self.wire_combo = QComboBox()
+        for key, label in WIRE_SIZES:
+            self.wire_combo.addItem(label, key)
+        self.wire_combo.setToolTip("The wireframe strip is always the size of the sheet it guides; changing this changes the sheet size.")
+        self.wire_combo.currentIndexChanged.connect(self._wire_combo_changed)  # connected last: it drives the sheet size buttons
         lay.addSpacing(6)
         lay.addWidget(self._caption("Sheet size"))
         self.res_group = QButtonGroup(self)
@@ -341,6 +351,8 @@ class MainWindow(QMainWindow):
         reset.clicked.connect(self._reset_example)
         row.addWidget(reset)
         al.addLayout(row)
+        al.addWidget(self._caption("Wireframe resolution"))
+        al.addWidget(self.wire_combo)
         lay.addWidget(make_disclosure("Advanced", adv))
         lay.addWidget(adv)
 
@@ -460,8 +472,7 @@ class MainWindow(QMainWindow):
         page = QWidget()
         outer = QVBoxLayout(page)
         inner = QWidget()
-        inner.setMinimumWidth(400)
-        inner.setMaximumWidth(460)
+        inner.setFixedWidth(440)  # a fixed column: the ticking step/ETA/elapsed text can no longer resize it mid-run
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
@@ -475,6 +486,7 @@ class MainWindow(QMainWindow):
         self.bar.setTextVisible(False)
         self.detail_label = QLabel("")
         self.detail_label.setObjectName("muted")
+        self.detail_label.setWordWrap(True)  # wraps instead of forcing the fixed column wider when a stage runs long
         self.idle_label = QLabel("")
         self.idle_label.setObjectName("warn")
         self.idle_label.setWordWrap(True)
@@ -498,12 +510,12 @@ class MainWindow(QMainWindow):
         return lab
 
     def _refresh_res_note(self) -> None:
-        lines = [RESOLUTION_TEXT[self.resolution_key]]
-        for key, opt in self.res_options.items():
-            if opt.note and (not opt.enabled or opt.warn or key == self.resolution_key):
-                color = MUTED if opt.enabled and not opt.warn else WARN
-                lines.append(f"<span style='color:{color}'>{html.escape(RESOLUTION_NAME[key])}: {html.escape(opt.note)}</span>")
-        self.res_note.setText("<br>".join(lines))
+        # One calm line for the chosen size only; the other sizes' reasons stay on their button tooltips.
+        opt = self.res_options[self.resolution_key]
+        line = RESOLUTION_TEXT[self.resolution_key]
+        if opt.warn and opt.note:
+            line += f" &nbsp;&middot;&nbsp; <span style='color:{WARN_SOFT}'>{html.escape(opt.note)}</span>"
+        self.res_note.setText(line)
 
     # -- proportions & skeleton -----------------------------------------------
     def _stored_proportions(self) -> dict[str, Any]:
@@ -549,6 +561,9 @@ class MainWindow(QMainWindow):
         self.height_spin.setSingleStep(0.01)
         self.height_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self.height_spin.setFixedWidth(72)
+        digits = self.height_spin.font()
+        digits.setFamilies(["Cascadia Mono", "Consolas", "monospace"])  # fixed-width digits: the readout stops jittering while dragging
+        self.height_spin.setFont(digits)
         self.height_spin.setToolTip("Figure height on the wireframe. 1.0 fills about 90% of the frame.")
         self._set_height(stored["height_scale"])
         self.height_slider.valueChanged.connect(lambda v: self._height_changed(v / 100))
@@ -585,12 +600,8 @@ class MainWindow(QMainWindow):
         self._set_head(stored["head_count"])
         self.head_slider.valueChanged.connect(self._head_changed)
 
-        lay.addWidget(self._caption("Wireframe resolution"))
-        self.wire_combo = QComboBox()
-        for key, label in WIRE_SIZES:
-            self.wire_combo.addItem(label, key)
-        self.wire_combo.currentIndexChanged.connect(self._wire_combo_changed)  # connected last: it drives the sheet size buttons
-        lay.addWidget(self.wire_combo)
+        # The wireframe resolution combo lives in the editor's Advanced disclosure (see _editor_panel):
+        # it auto-follows the Sheet size choice and only acts as an override when the user changes it.
 
         lay.addWidget(self._caption("Pose preset"))
         self.pose_preset_buttons: dict[str, QPushButton] = {}
@@ -953,7 +964,9 @@ class MainWindow(QMainWindow):
 
     # -- services -------------------------------------------------------------
     def _update_service_label(self) -> None:
-        parts = [("Image engine", self.comfy_state)]
+        # While a run is in flight the window knows the engine is busy; show that instead of a frozen "ready".
+        engine = "generating" if self.generating else self.comfy_state
+        parts = [("Image engine", engine)]
         if self.llm:
             parts.append(("Assistant", self.llm_state))
         self.svc_label.setText("&nbsp;&nbsp;&nbsp;&nbsp;".join(
@@ -1007,6 +1020,9 @@ class MainWindow(QMainWindow):
         repolish(self.llm_status)
 
     # -- chat -----------------------------------------------------------------
+    def _refresh_send_btn(self, _text: str = "") -> None:
+        self.send_btn.setEnabled(bool(self.chat_input.text().strip()))
+
     def _send_chat(self) -> None:
         text = self.chat_input.text().strip()
         if not text or not self.llm:
@@ -1102,6 +1118,7 @@ class MainWindow(QMainWindow):
         self._save_proportions()
         self.cancel.clear()
         self.generating = True
+        self._update_service_label()  # the engine dot flips to "generating" for the whole run
         self.gen_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
         self.preview_stack.setCurrentIndex(1)
@@ -1116,6 +1133,7 @@ class MainWindow(QMainWindow):
         for rb in self.res_buttons.values():
             rb.setEnabled(False)
         self.prop_box.setEnabled(False)
+        self.wire_combo.setEnabled(False)  # lives in Advanced now: lock it with the rest of the run controls
         merge = self.merge_check.isChecked()
         multiplier = self.mult_slider.value() / 100
         force_python = bool(self.backend_combo.currentData())
@@ -1157,9 +1175,11 @@ class MainWindow(QMainWindow):
 
     def _gen_done(self) -> None:
         self.generating = False
+        self._update_service_label()  # back to "ready" (or the failed state) once the run ends
         for key, rb in self.res_buttons.items():
             rb.setEnabled(self.res_options[key].enabled)
         self.prop_box.setEnabled(True)
+        self.wire_combo.setEnabled(True)
         self.bar.setRange(0, 1000)
         self._show_preview_tab(self.preview_tab)
         self.cancel_btn.setVisible(False)

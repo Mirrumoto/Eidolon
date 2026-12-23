@@ -157,7 +157,9 @@ def test_app_chat_updates_prompts(app, tmp_path, no_services, monkeypatch):
     assert wait_for(app, lambda: win.spec is not None)
     assert "tired soldier" in win.pos_edit.toPlainText()
     assert win.neg_edit.toPlainText().endswith("tattoos")
-    assert win.send_btn.isEnabled()
+    assert not win.send_btn.isEnabled()  # the send cleared the input, so Send dims again...
+    win.chat_input.setText("make her older")
+    assert win.send_btn.isEnabled()  # ...and lights up as soon as there is something to send
     win.close()
 
 
@@ -343,7 +345,7 @@ def test_proportion_controls_start_at_the_requested_defaults(app, tmp_path, no_s
     assert win.height_spin.value() == 1.0 and win.height_slider.value() == 100
     assert (win.head_slider.minimum() / 2, win.head_slider.maximum() / 2) == (4.0, 9.0)
     assert win.head_slider.value() / 2 == 7.5 and win.head_preset_buttons[7.5].isChecked()
-    assert win.wire_combo.currentData() == "large" and win.wire_combo.itemText(0).startswith("1536x1024")
+    assert win.wire_combo.currentData() == "large" and win.wire_combo.itemText(0).startswith("1536 \u00d7 1024")  # same " w × h " format as the sheet buttons
     assert (win.mult_slider.minimum(), win.mult_slider.maximum(), win.mult_slider.value()) == (85, 130, 115)
     assert [win.backend_combo.itemText(i) for i in range(2)] == ["Auto (Blender if found)", "Pure Python"]
     assert not win.merge_check.isChecked() and not win.mult_slider.isEnabled()

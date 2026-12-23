@@ -18,11 +18,14 @@ BORDER_HOVER = "#3A4352"
 TEXT = "#ECEEF2"
 MUTED = "#8A94A6"
 FAINT = "#5B6475"
+DISABLED = "#7A8494"  # disabled text: readable while a run locks the form, still clearly not interactive
+DISABLED_BORDER = "#3A4250"
 ACCENT = "#6EE7F9"
 ACCENT_HOVER = "#4CD5EA"
 ACCENT_TINT = "rgba(110, 231, 249, 31)"
 OK = "#4ADE80"
 WARN = "#FBBF24"
+WARN_SOFT = "#C9A24B"  # the same amber, dimmed: for notes that inform without shouting
 ERR = "#F87171"
 
 FONT_FAMILIES = ["Segoe UI Variable Text", "Segoe UI"]
@@ -70,7 +73,7 @@ QLabel#muted { color: $muted; }
 QLabel#warn { color: $warn; }
 QLabel#bad { color: $err; }
 QLabel#good { color: $ok; }
-QLabel:disabled, QLabel#heading:disabled, QLabel#muted:disabled { color: $faint; }
+QLabel:disabled, QLabel#heading:disabled, QLabel#muted:disabled { color: $disabled; }
 QLabel#badge { background: $accent_tint; color: $accent; border-radius: 14px; font-weight: 600; }
 
 QFrame#header { background: $panel; border: none; border-bottom: 1px solid $border; }
@@ -90,33 +93,36 @@ QSplitter::handle { background: transparent; }
 QPushButton { padding: 8px 18px; border-radius: 8px; border: 1px solid $border; background: $elev; color: $text; }
 QPushButton:hover { background: $elev_hover; border: 1px solid $border_hover; }
 QPushButton:pressed { background: $border; }
-QPushButton:disabled { color: $faint; background: $panel; border: 1px solid $border; }
+QPushButton:disabled { color: $disabled; background: $panel; border: 1px solid $disabled_border; }
 QPushButton::menu-indicator { image: none; width: 0; }
 QPushButton#primary { background: $accent; color: $bg; border: 1px solid $accent; font-weight: 600; padding: 10px 22px; }
 QPushButton#primary:hover { background: $accent_hover; border: 1px solid $accent_hover; }
-QPushButton#primary:disabled { background: #1B2D33; color: #4F7F89; border: 1px solid #1B2D33; }
+QPushButton#primary:disabled { background: #1B2D33; color: #5F94A0; border: 1px solid #1B2D33; }
+QPushButton#secondary { background: transparent; border: 1px solid $accent; color: $accent; }
+QPushButton#secondary:hover { background: $accent_tint; border: 1px solid $accent_hover; color: $accent_hover; }
+QPushButton#secondary:disabled { background: transparent; border: 1px solid $disabled_border; color: $disabled; }
 QPushButton#ghost { background: transparent; border: 1px solid transparent; color: $muted; padding: 6px 12px; }
-QPushButton#ghost:hover { background: $elev; color: $text; }
+QPushButton#ghost:hover { background: $elev; color: $text; border: 1px solid $border_hover; }
 QPushButton#disclosure { background: transparent; border: none; color: $muted; padding: 4px 0; text-align: left; }
 QPushButton#disclosure:hover { color: $text; background: transparent; }
 QPushButton#seg { padding: 8px 16px; background: $elev; border: 1px solid $border; }
 QPushButton#seg:hover { border: 1px solid $border_hover; }
 QPushButton#seg:checked { background: $accent_tint; border: 1px solid $accent; color: $accent; }
-QPushButton#seg:disabled { color: $faint; background: $panel; }
+QPushButton#seg:disabled { color: $disabled; background: $panel; }
 
 QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QDoubleSpinBox {
     background: $elev; border: 1px solid $border; border-radius: 8px; padding: 8px 10px;
     selection-background-color: #2D6B75; selection-color: $text;
 }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus { border: 1px solid $accent; }
-QDoubleSpinBox:disabled { color: $faint; }
+QDoubleSpinBox:disabled { color: $disabled; }
 QSlider::groove:horizontal { height: 4px; background: $border; border-radius: 2px; }
 QSlider::sub-page:horizontal { background: $accent; border-radius: 2px; }
 QSlider::handle:horizontal { background: $text; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }
 QSlider::handle:horizontal:hover { background: $accent; }
-QSlider::sub-page:horizontal:disabled { background: $faint; }
-QSlider::handle:horizontal:disabled { background: $faint; }
-QLineEdit:disabled { color: $faint; }
+QSlider::sub-page:horizontal:disabled { background: $disabled; }
+QSlider::handle:horizontal:disabled { background: $disabled; }
+QLineEdit:disabled { color: $disabled; }
 QTextBrowser#flat { background: transparent; border: none; padding: 0; }
 QComboBox::drop-down { border: none; width: 28px; }
 QComboBox::down-arrow { image: $chevron; width: 12px; height: 12px; }
@@ -127,7 +133,7 @@ QCheckBox::indicator { width: 18px; height: 18px; border-radius: 5px; border: 1p
 QCheckBox::indicator:hover { border: 1px solid $accent; }
 QCheckBox::indicator:checked { background: $accent; border: 1px solid $accent; image: $check; }
 QRadioButton { spacing: 10px; }
-QRadioButton:disabled { color: $faint; }
+QRadioButton:disabled { color: $disabled; }
 QRadioButton#cardtitle { font-weight: 600; font-size: 11pt; }
 QRadioButton::indicator { width: 16px; height: 16px; border-radius: 9px; border: 1px solid $border_hover; background: $bg; }
 QRadioButton::indicator:hover { border: 1px solid $accent; }
@@ -161,7 +167,8 @@ def build_qss() -> str:
     icons = _make_icons()
     return _QSS_TEMPLATE.substitute(
         bg=BG, panel=PANEL, elev=ELEV, elev_hover=ELEV_HOVER, border=BORDER, border_hover=BORDER_HOVER, text=TEXT, muted=MUTED,
-        faint=FAINT, accent=ACCENT, accent_hover=ACCENT_HOVER, accent_tint=ACCENT_TINT, ok=OK, warn=WARN, err=ERR, **icons,
+        faint=FAINT, disabled=DISABLED, disabled_border=DISABLED_BORDER, accent=ACCENT, accent_hover=ACCENT_HOVER,
+        accent_tint=ACCENT_TINT, ok=OK, warn=WARN, err=ERR, **icons,
     )
 
 
@@ -178,7 +185,7 @@ def _palette() -> QPalette:
     ):
         pal.setColor(role, QColor(color))
     for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
-        pal.setColor(QPalette.Disabled, role, QColor(FAINT))
+        pal.setColor(QPalette.Disabled, role, QColor(DISABLED))
     return pal
 
 
