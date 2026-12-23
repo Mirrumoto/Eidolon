@@ -77,6 +77,32 @@ def test_cached_nodes_count_as_done():
     assert t.snapshot().fraction == pytest.approx(1.0)
 
 
+def test_save_image_does_not_open_the_save_stage_before_the_3d_pass():
+    """The bundled SaveImage nodes (28-31) run right after the 2D split, long before decode3d/mesh.
+
+    Stage 12 ("Saving your files") must stay pending through the whole 3D pass and only light up
+    when SaveGLB (node 10, the last node of every bundled workflow) actually starts.
+    """
+    t = ProgressTracker(load_wf("chroma.json"), "p")
+    # The whole 2D half finishes: loaders, prompts, sampling, decode, cut-out and the split views.
+    two_d = ("21", "34", "35", "36", "40", "43", "41", "24", "22", "23", "42", "25", "26",
+             "27:14", "27:13", "27:17", "27:18", "28", "27:19", "29", "30", "31")
+    for nid in two_d:
+        t.handle(msg("progress_state", prompt_id="p", nodes={nid: {"state": "finished", "value": 1, "max": 1}}))
+    states = dict(t.snapshot().stages)
+    assert states["Splitting into front, side and back views"] == "done"
+    assert states["Saving your files"] == "pending"  # SaveImage nodes must not mark stage 12 active
+    assert t.snapshot().stage_index <= 7  # the counter is still in the 3D half of the run
+
+    # The 3D half finishes; now SaveGLB runs and stage 12 becomes active.
+    three_d = ("19_1", "19_3", "19_4", "19_13", "19_14", "19_15", "19_6", "19_7", "19_8", "19_9")
+    for nid in three_d:
+        t.handle(msg("progress_state", prompt_id="p", nodes={nid: {"state": "finished", "value": 1, "max": 1}}))
+    assert dict(t.snapshot().stages)["Saving your files"] == "pending"
+    t.handle(msg("executing", node="10", prompt_id="p"))
+    assert dict(t.snapshot().stages)["Saving your files"] == "active"
+
+
 def test_other_prompts_are_ignored():
     t = ProgressTracker(load_wf("chroma.json"), "mine")
     assert t.handle(msg("executing", node="25", prompt_id="someone-else")) is False

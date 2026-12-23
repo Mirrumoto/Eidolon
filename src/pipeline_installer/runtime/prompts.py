@@ -178,3 +178,162 @@ def build_prompts(spec: CharacterSpec, style: str = "t5", canvas: tuple[int, int
 
 def example_prompts(style: str, canvas: tuple[int, int] = DEFAULT_CANVAS) -> tuple[str, str]:
     return build_prompts(CharacterSpec.from_dict(EXAMPLE_SPEC), style, canvas)
+
+
+# -- subject / rule split ------------------------------------------------------------------------
+# The Concept tab shows the character *subject* on its own and offers the turnaround boilerplate as
+# toggleable rules. Every clause below is copied verbatim from PREFIX / BODY / SUFFIX (or
+# SDXL_TEMPLATE); nothing is invented. ``build_prompts`` above stays the single source of truth for
+# the full templates — the headless runner and saved configs keep using it unchanged.
+
+
+@dataclass(frozen=True)
+class PromptRule:
+    """One toggleable group of turnaround boilerplate clauses."""
+
+    key: str
+    label: str
+    hint: str  # what switching the rule off actually drops from the prompt
+    clauses: tuple[str, ...]  # verbatim template clauses, emitted in order when the rule is on
+
+
+def _split_clauses(text: str) -> tuple[str, ...]:
+    return tuple(part.strip() for part in text.split(",") if part.strip())
+
+
+# The framing rule carries the sheet's canvas size, so its clause is a format string, not plain text.
+FRAMING_CLAUSE = PREFIX
+# Structural glue that is never a rule: it opens BODY and closes SUFFIX in every bundled workflow.
+BODY_HEAD = "Same exact character in all three views, raw unedited studio photograph of"
+FIGURES_TAIL = "strictly three figures total, nothing else in frame"
+
+PROMPT_RULES: tuple[PromptRule, ...] = (
+    PromptRule("framing", "3-view orthographic framing",
+               "The three-views-in-a-row layout and the sheet's canvas size.",
+               (FRAMING_CLAUSE,)),
+    PromptRule("skin", "Natural skin & matte fabric",
+               "Skin pores, natural tone variations, film grain and matte fabric — the anti-CG look.",
+               _split_clauses("visible skin pores, slight natural skin tone variations, subtle natural asymmetry, "
+                              "unretouched candid film grain, matte fabric")),
+    PromptRule("focus", "Sharp focus, head to toe",
+               "The 85mm full-body sharp-focus framing of every figure.",
+               _split_clauses("shot on 85mm lens, sharp focus across the entire body, full body head to toe in all three views")),
+    PromptRule("pose", "Neutral A-pose alignment",
+               "Identical height, feet aligned, upright A-pose with arms relaxed away from the body.",
+               _split_clauses("identical height, head level and feet aligned across the bottom edge, standing upright in a neutral A-pose, "
+                              "arms relaxed slightly away from sides with clear white space between arms and torso, palms facing slightly inward, "
+                              "feet shoulder-width apart, barefoot")),
+    PromptRule("hair", "Hair tied up, neck exposed",
+               "The hair-tied-up clause that keeps the neck, ears and shoulders visible for the 3D pass.",
+               ("{hair} tied up in a tight high bun or ponytail, completely exposing the neck, ears, and shoulders",)),
+    PromptRule("lighting", "Flat studio lighting",
+               "Shadowless overcast studio lighting with clean albedo colours and no dramatic lights.",
+               _split_clauses("flat even shadowless overcast studio lighting, soft diffuse illumination with clean natural albedo colors, "
+                              "no rim light and no dramatic key light, no harsh nose or cheek shadows")),
+    PromptRule("background", "Clean white background",
+               "The pure solid white seamless background the cut-out step relies on.",
+               ("pure solid white seamless background",)),
+)
+
+RULE_KEYS = tuple(rule.key for rule in PROMPT_RULES)
+
+
+def default_rule_state() -> dict[str, bool]:
+    """Every rule on: the composed prompt then equals ``build_prompts`` output byte for byte."""
+    return {key: True for key in RULE_KEYS}
+
+
+def subject_from_spec(spec: CharacterSpec) -> str:
+    """The character block that fills the templates' subject slots (description, build, outfit)."""
+    d, b, o = clean_positive(spec.description), clean_positive(spec.build), clean_positive(spec.outfit)
+    return f"{d}, {b}, wearing {o}" if d or b or o else ""
+
+
+def example_subject() -> str:
+    """The example character block the Subject edit starts with (the templates' character slots)."""
+    return subject_from_spec(CharacterSpec.from_dict(EXAMPLE_SPEC))
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def compose_positive(subject: str, rules: dict[str, bool], style: str = "t5",
+                     canvas: tuple[int, int] = DEFAULT_CANVAS, hair: str = "") -> str:
+    """The prompt for a run: the Subject text plus whichever rule clauses are enabled.
+
+    Slot-faithful by construction: the subject fills the templates' character slots and each rule
+    contributes its verbatim boilerplate clauses, so with ``example_subject()`` every rule on and
+    ``hair`` set to the example's hair colour the result equals ``build_prompts`` output exactly.
+    Clauses already present in the subject (a pasted full prompt, or an assistant write-back) are
+    never emitted a second time. Disabling a rule simply drops its clauses; nothing is rewritten.
+    """
+    clean = clean_positive(subject.strip()) or "an adult person"
+    hair_word = f"{clean_positive(hair)} hair" if clean_positive(hair) else "hair"
+    seen = _norm(subject)  # the dedupe guard: never repeat boilerplate the subject already carries
+
+    def emit(clause: str):
+        clause = clause.strip()
+        return None if not clause or _norm(clause) in seen else clause
+
+    if style == "sdxl":
+        # SDXL_TEMPLATE's own clauses, in template order; the framing rule also covers its tail.
+        head = ("character turnaround sheet, three full-body views of the same character in one horizontal row: "
+                "front view, left side profile, back view, evenly spaced, orthographic, plain white background")
+        parts = [head] if rules.get("framing", True) else []
+        parts.append(clean)
+        for enabled, clause in (
+            (rules.get("hair", True), f"{hair_word} tied up in a high bun"),
+            (rules.get("pose", True), "barefoot, neutral A-pose, arms slightly away from body, head to toe, same height"),
+            (rules.get("skin", True), "photo, natural skin texture, film grain"),
+            (rules.get("lighting", True), "flat even shadowless overcast studio lighting, clean diffuse albedo colors"),
+            (rules.get("focus", True), "sharp focus"),
+            (rules.get("framing", True), "nothing else in frame"),
+        ):
+            if enabled:
+                emitted = emit(clause)
+                if emitted:
+                    parts.append(emitted)
+        return ", ".join(parts)
+
+    # t5: PREFIX, then BODY's segments around the subject, then SUFFIX — the exact build_prompts order.
+    body: list[str] = []
+    head = emit(BODY_HEAD)
+    body.append(f"{head} {clean}" if head else clean)
+    for rule in PROMPT_RULES:
+        if rule.key == "framing" or not rules.get(rule.key, True):
+            continue
+        for raw in rule.clauses:
+            clause = raw.format(hair=hair_word) if "{hair}" in raw else raw
+            emitted = emit(clause)
+            if emitted:
+                body.append(emitted)
+    tail = emit(FIGURES_TAIL)
+    if tail:
+        body.append(tail)
+    framing = ""
+    if rules.get("framing", True):
+        clause = emit(FRAMING_CLAUSE.format(w=canvas[0], h=canvas[1]))
+        framing = f"{clause} " if clause else ""
+    return framing + ", ".join(body)
+
+
+# Subject phrases that clash with boilerplate the rules inject. Deliberately narrow: only pairs a
+# turnaround sheet genuinely cannot honour, so the inline note stays rare and trustworthy.
+CONFLICTS: tuple[tuple[str, str, str], ...] = (
+    ("nude", "skin", "The skin rule adds matte-fabric and skin-texture wording that assumes clothing; "
+                     "turn the rule off or reword the subject."),
+)
+
+
+def find_conflicts(subject: str, rules: dict[str, bool]) -> list[tuple[str, str]]:
+    """(rule key, message) pairs where the Subject text contradicts an enabled rule.
+
+    Non-destructive by design: this only ever feeds a hint label — user text is never rewritten.
+    """
+    low = _norm(subject)
+    found: list[tuple[str, str]] = []
+    for phrase, key, message in CONFLICTS:
+        if rules.get(key, True) and phrase in low and all(k != key for k, _ in found):
+            found.append((key, message))
+    return found

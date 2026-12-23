@@ -1,5 +1,7 @@
 import json
+import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -15,9 +17,11 @@ from pipeline_installer.paths import assets_path
 from pipeline_installer.runtime import headcrop
 from pipeline_installer.runtime import merge_head_body as mhb
 from pipeline_installer.runtime import orchestrator as orch
-from pipeline_installer.runtime.llm import LlmClient, LlmError, parse_spec
+from pipeline_installer.runtime import outputs
+from pipeline_installer.runtime.llm import LlmClient, LlmError, LlmHttpError, is_unavailable, parse_spec
 from pipeline_installer.runtime.prompts import (
-    BASELINE_NEGATIVE, EXAMPLE_SPEC, CharacterSpec, PoseParams, build_prompts, clean_positive, example_prompts,
+    BASELINE_NEGATIVE, EXAMPLE_SPEC, CharacterSpec, PoseParams, build_prompts, clean_positive, compose_positive,
+    default_rule_state, example_prompts, example_subject, find_conflicts, subject_from_spec,
 )
 from pipeline_installer.updates import diff_manifests
 from pipeline_installer.validate import check_canvas, validate_head_workflow, validate_workflow
@@ -79,6 +83,54 @@ def test_extra_negative_is_appended():
 def test_sdxl_prompt_is_shorter():
     spec = CharacterSpec.from_dict({"description": "a man", "build": "stocky", "outfit": "a red shirt", "hair_color": "black"})
     assert len(build_prompts(spec, "sdxl")[0]) < len(build_prompts(spec, "t5")[0])
+
+
+# -- subject / rule composition --------------------------------------------------
+def test_subject_from_spec_fills_the_character_slots():
+    spec = CharacterSpec.from_dict(EXAMPLE_SPEC)
+    assert subject_from_spec(spec) == example_subject()
+    assert "wearing" in example_subject() and "character turnaround sheet" not in example_subject()
+    assert subject_from_spec(CharacterSpec("", "", "", "")) == ""
+
+
+def test_compose_positive_with_every_rule_on_equals_build_prompts():
+    # The whole point of the split: with the default rule state the composed prompt is the old
+    # full prompt byte for byte, for both prompt styles and either canvas.
+    spec = CharacterSpec.from_dict(EXAMPLE_SPEC)
+    hair = EXAMPLE_SPEC["hair_color"]
+    for style, canvas in (("t5", (1536, 1024)), ("t5", (1152, 768)), ("sdxl", (1152, 768))):
+        composed = compose_positive(example_subject(), default_rule_state(), style, canvas, hair)
+        assert composed == build_prompts(spec, style, canvas)[0]
+
+
+def test_compose_positive_drops_the_clauses_of_disabled_rules():
+    rules = default_rule_state()
+    rules["skin"] = False
+    rules["framing"] = False
+    out = compose_positive(example_subject(), rules, "t5", (1536, 1024), EXAMPLE_SPEC["hair_color"])
+    assert "matte fabric" not in out and "visible skin pores" not in out  # skin rule gone
+    assert "character turnaround sheet" not in out and "1536x1024 frame" not in out  # framing rule gone
+    assert "a woman in her late twenties" in out  # the subject itself is never touched
+    assert "tied up in a tight high bun" in out  # rules still on keep their clauses
+
+
+def test_compose_positive_never_duplicates_boilerplate_already_in_the_subject():
+    # A pasted full prompt (or an assistant write-back) must not make the composed prompt repeat itself.
+    spec = CharacterSpec.from_dict(EXAMPLE_SPEC)
+    pasted = build_prompts(spec, "t5", (1536, 1024))[0]
+    out = compose_positive(pasted, default_rule_state(), "t5", (1536, 1024), EXAMPLE_SPEC["hair_color"])
+    assert out.count("matte fabric") == 1
+    assert out.count("character turnaround sheet") == 1
+    assert out.count("tied up in a tight high bun") == 1
+    assert out.count("flat even shadowless overcast studio lighting") == 1
+
+
+def test_find_conflicts_flags_a_nude_subject_against_the_skin_rule():
+    assert find_conflicts("a fully nude figure", default_rule_state())  # skin rule on: clash reported
+    rules = default_rule_state()
+    rules["skin"] = False
+    assert find_conflicts("a fully nude figure", rules) == []  # rule off: nothing to clash with
+    assert find_conflicts(example_subject(), default_rule_state()) == []  # a normal subject stays quiet
 
 
 # -- LLM client ----------------------------------------------------------------
@@ -175,6 +227,56 @@ def test_extract_spec_fails_loudly_after_two_bad_answers(fake_llm):
     FakeLlm.replies = ["no json here", "still no json"]
     with pytest.raises(LlmError, match="expected fields"):
         LlmClient(fake_llm).extract_spec("make a woman")
+
+
+def _error_server(status: int, body: bytes) -> HTTPServer:
+    """A local server that answers every POST with the given status and raw body."""
+
+    class ErrorLlm(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), ErrorLlm)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_http_error_carries_status_and_body_snippet():
+    server = _error_server(500, b'{"error": "model overloaded"}')
+    try:
+        with pytest.raises(LlmError) as info:
+            LlmClient(f"http://127.0.0.1:{server.server_port}").extract_spec("make a woman")
+        assert isinstance(info.value, LlmHttpError) and info.value.status == 500
+        assert "HTTP 500" in str(info.value) and "model overloaded" in str(info.value)
+        assert not is_unavailable(str(info.value))  # a rejected request must never trigger the restart loop
+    finally:
+        server.shutdown()
+
+
+def test_http_error_tolerates_empty_and_binary_bodies():
+    for status, body in ((400, b""), (422, b"\x00\xff binary junk"), (503, b"x" * 5000)):
+        server = _error_server(status, body)
+        try:
+            with pytest.raises(LlmError) as info:
+                LlmClient(f"http://127.0.0.1:{server.server_port}").extract_spec("make a woman")
+            assert f"HTTP {status}" in str(info.value) and not is_unavailable(str(info.value))
+            assert len(str(info.value)) < 400  # the body snippet stays capped, never floods the chat log
+        finally:
+            server.shutdown()
+
+
+def test_is_unavailable_stays_strict_for_connection_failures():
+    assert is_unavailable("The language model did not respond: connection refused")
+    assert not is_unavailable("HTTP 400 from the language model: prompt too long")
+    assert not is_unavailable("HTTP 500 from the language model")
 
 
 # -- dynamic OpenPose wireframe + head crops ----------------------------------------------
@@ -462,6 +564,97 @@ def test_unreachable_comfy_message(tmp_path):
         orch.run_pipeline("http://127.0.0.1:9", load_wf("chroma.json"), "p", "n", tmp_path)
 
 
+# -- live output matching and run grouping -----------------------------------------
+def test_classify_matches_the_bundled_workflow_filenames():
+    # The exact names SaveImage 28-31, SaveGLB 10 and the merge backend write (verified against
+    # chroma.json / zimage.json / sdxl.json / hunyuan3d_head.json), plus head crops.
+    assert outputs.classify(Path("ComfyUI_00007_.png")) == "sheet"
+    assert outputs.classify(Path("ComfyUI_front_00007_.png")) == "front"
+    assert outputs.classify(Path("ComfyUI_left_00007_.png")) == "left"
+    assert outputs.classify(Path("ComfyUI_back_00007_.png")) == "back"
+    assert outputs.classify(Path("ComfyUI_head_front_00007_.png")) == "head_crop"
+    assert outputs.classify(Path("3d") / "ComfyUI_00007_.glb") == "body_glb"
+    assert outputs.classify(Path("3d") / "ComfyUI_head_00007_.glb") == "head_glb"
+    assert outputs.classify(Path("ComfyUI_merged_python_00007_.glb")) == "merged_glb"
+    assert outputs.classify(Path("ComfyUI_merged_00007_.glb")) == "merged_glb"  # no backend tag
+    assert outputs.classify(Path("whatever.png")) == "other"
+
+
+def test_new_files_since_reports_only_files_written_after_the_run_started(tmp_path):
+    stale = tmp_path / "ComfyUI_00010_.png"  # leftover of a previous run
+    fresh = tmp_path / "ComfyUI_front_00011_.png"
+    for path in (stale, fresh):
+        path.write_bytes(b"x")
+    past = time.time() - 3600
+    os.utime(stale, (past, past))
+    assert outputs.new_files_since(tmp_path, time.time() - orch.FILE_MTIME_SLACK_SECS) == [fresh]
+    assert outputs.new_files_since(tmp_path, past - 10) == [stale, fresh]  # oldest first
+
+
+def test_run_pipeline_reports_only_this_runs_own_files_midrun(fake_comfy, tmp_path):
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    stale = output_dir / "ComfyUI_00010_.png"
+    stale.write_bytes(b"x")
+    os.utime(stale, (time.time() - 3600, time.time() - 3600))
+    fresh = output_dir / "ComfyUI_front_00011_.png"  # written by the run about to start
+    fresh.write_bytes(b"x")
+    FakeComfy.history = {"abc": {"status": {"status_str": "success", "completed": True, "messages": []}, "outputs": {
+        "10": {"3d": [{"filename": "ComfyUI_00011_.glb", "subfolder": "3d", "type": "output"}]},
+        "29": {"images": [{"filename": "ComfyUI_front_00011_.png", "subfolder": "", "type": "output"}]}}}}
+    seen: list = []
+    result = orch.run_pipeline(fake_comfy, load_wf("chroma.json"), "p", "n", output_dir, seed=3,
+                               on_files=lambda paths: seen.extend(paths))
+    assert fresh in seen and stale not in seen  # the previous run's leftovers are never reported
+    assert result.image_files == [output_dir / "ComfyUI_front_00011_.png"]
+
+
+def test_scan_runs_groups_one_generation_per_counter(tmp_path):
+    out = tmp_path / "output"
+    (out / "3d").mkdir(parents=True)
+    for name in ("ComfyUI_00011_.png", "ComfyUI_front_00011_.png", "ComfyUI_left_00011_.png",
+                 "ComfyUI_back_00011_.png"):
+        (out / name).write_bytes(b"x")
+    (out / "3d" / "ComfyUI_00011_.glb").write_bytes(b"x")
+    (out / "ComfyUI_merged_python_00011_.glb").write_bytes(b"x")
+    older = out / "ComfyUI_00010_.png"  # a previous run, an hour old
+    older.write_bytes(b"x")
+    os.utime(older, (time.time() - 3600, time.time() - 3600))
+
+    groups = outputs.scan_runs(out)
+    assert len(groups) == 2 and groups[0].counter == 11  # newest run first
+    newest = groups[0]
+    assert newest.sheet.name == "ComfyUI_00011_.png"
+    assert {view: path.name for view, path in newest.cutouts.items()} == {
+        "front": "ComfyUI_front_00011_.png", "left": "ComfyUI_left_00011_.png", "back": "ComfyUI_back_00011_.png"}
+    assert newest.glb.name == "ComfyUI_merged_python_00011_.glb"  # the merged mesh wins over the body
+    assert newest.badges == ["2D", "3D", "Merged"]
+    assert groups[1].counter == 10 and groups[1].badges == ["2D"]
+
+
+def test_scan_runs_keeps_uncountered_files_as_their_own_groups(tmp_path):
+    out = tmp_path / "output"
+    out.mkdir()
+    (out / "renamed_export.png").write_bytes(b"x")  # no ComfyUI counter: never merged into a group
+    (out / "ComfyUI_00001_.png").write_bytes(b"x")
+    groups = outputs.scan_runs(out)
+    assert len(groups) == 2
+    by_counter = {group.counter: group for group in groups}
+    assert [path.name for path in by_counter[None].files] == ["renamed_export.png"]
+    assert by_counter[1].sheet.name == "ComfyUI_00001_.png"
+
+
+def test_scan_runs_caps_to_the_newest_files(tmp_path):
+    out = tmp_path / "output"
+    out.mkdir()
+    for counter in range(1, 6):
+        path = out / f"ComfyUI_{counter:05}_.png"
+        path.write_bytes(b"x")
+        os.utime(path, (1000.0 + counter, 1000.0 + counter))
+    groups = outputs.scan_runs(out, limit=2)
+    assert {group.counter for group in groups} == {4, 5}  # only the two newest runs survive the cap
+
+
 class FakeVramComfy(BaseHTTPRequestHandler):
     """ComfyUI stand-in whose VRAM drops step by step after /free, like a worker unloading models."""
     used_gb: list = []
@@ -514,6 +707,29 @@ def test_release_memory_waits_until_the_vram_has_really_dropped(fake_vram_comfy)
 
 def test_release_memory_without_readable_vram_does_not_wait(fake_comfy):
     assert orch.release_memory(fake_comfy) is None  # the plain fake has no device stats
+
+
+def test_vram_stats_reads_used_and_total_from_system_stats(fake_vram_comfy):
+    FakeVramComfy.used_gb = [3.5]
+    assert orch.vram_stats(fake_vram_comfy) == (pytest.approx(3.5), pytest.approx(20.0))
+    assert orch._vram_in_use_gb(fake_vram_comfy) == pytest.approx(3.5)  # the wrapper keeps its contract
+
+
+def test_vram_stats_degrades_gracefully(monkeypatch):
+    gib = 1024**3
+    monkeypatch.setattr(orch, "_http_json", lambda url, **kw: {"devices": [{"vram_free": 4 * gib}]})
+    assert orch.vram_stats("http://x") == (None, None)  # no vram_total reported: nothing is readable
+    monkeypatch.setattr(orch, "_http_json", lambda url, **kw: {"devices": [{"vram_total": 20 * gib, "vram_free": 16 * gib}]})
+    assert orch.vram_stats("http://x") == (4.0, 20.0)
+    monkeypatch.setattr(orch, "_http_json", lambda url, **kw: {})  # no devices list at all
+    assert orch.vram_stats("http://x") is None
+
+    def refused(url, **kw):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(orch, "_http_json", refused)
+    assert orch.vram_stats("http://x") is None  # unreachable server: degrades, never throws
+    assert orch._vram_in_use_gb("http://x") is None
 
 
 def test_head_pass_gets_its_own_timeout_headroom(fake_comfy, tmp_path, monkeypatch):

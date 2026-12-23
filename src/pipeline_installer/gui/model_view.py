@@ -1,4 +1,9 @@
-"""Auto-rotating 3D preview of a generated model (OpenGL, flat-shaded clay look)."""
+"""Auto-rotating 3D preview of a generated model (OpenGL, flat-shaded clay look).
+
+Shading modes ("lit", "clay", "wireframe") switch through one uniform on the existing shader, and
+the turntable is a gate on the spin timer: both stay inside PySide6-Essentials' QtOpenGLWidgets, so
+no extra packages are needed. Everything works offline.
+"""
 from __future__ import annotations
 
 import math
@@ -22,6 +27,13 @@ GL_TRIANGLES = 0x0004
 GL_FLOAT = 0x1406
 GL_UNSIGNED_SHORT = 0x1403
 GL_UNSIGNED_INT = 0x1405
+GL_LINE = 0x1B01
+GL_FILL = 0x1B02
+GL_FRONT_AND_BACK = 0x0408
+
+# The shading switch offered by the 3D tab; "lit" is the default and the fallback for unknown names.
+SHADING_MODES = ("lit", "clay", "wireframe")
+SHADING_INDEX = {name: i for i, name in enumerate(SHADING_MODES)}
 
 VERTEX = """#version 330 core
 layout(location = 0) in vec3 pos;
@@ -34,16 +46,30 @@ void main() {
 }
 """
 
-# Normals come from screen-space derivatives, so the GLB needs no normal data.
+# Normals come from screen-space derivatives, so the GLB needs no normal data. u_mode picks the
+# look: 0 lit (the default clay render), 1 clay/matcap-style for reading neck seams and pitting,
+# 2 wireframe (glPolygonMode draws the edges; this branch only colours them).
 FRAGMENT = """#version 330 core
 in vec3 vpos;
 out vec4 color;
+uniform int u_mode;
 void main() {
+    if (u_mode == 2) {
+        color = vec4(0.62, 0.72, 0.82, 1.0);
+        return;
+    }
     vec3 n = normalize(cross(dFdx(vpos), dFdy(vpos)));
     vec3 toEye = -normalize(vpos);
     if (dot(n, toEye) < 0.0) n = -n;
     vec3 key = normalize(vec3(0.45, 0.75, 0.5));
     vec3 fill = normalize(vec3(-0.7, -0.1, 0.4));
+    if (u_mode == 1) {
+        float wrap = 0.42 + 0.58 * max(dot(n, key), 0.0);
+        float spec = pow(max(dot(reflect(-key, n), toEye), 0.0), 24.0) * 0.35;
+        vec3 clay = vec3(0.78, 0.74, 0.70);
+        color = vec4(clamp(clay * wrap + vec3(spec), 0.0, 1.0), 1.0);
+        return;
+    }
     float light = 0.28 + 0.72 * max(dot(n, key), 0.0) + 0.28 * max(dot(n, fill), 0.0);
     float rim = pow(1.0 - max(dot(n, toEye), 0.0), 3.0) * 0.3;
     vec3 base = vec3(0.74, 0.78, 0.84);
@@ -67,7 +93,12 @@ class _Gpu:
 
 
 class ModelView(QOpenGLWidget):
-    """Shows a Mesh slowly spinning; drag to turn it, scroll to zoom, double-click to reset."""
+    """Shows a Mesh slowly spinning; drag to turn it, scroll to zoom, double-click to reset.
+
+    The turntable can be paused with :meth:`set_spinning` and the look switched between the
+    :data:`SHADING_MODES` with :meth:`set_shading`; both survive tab switches because the timer
+    follows visibility and the shader mode is re-applied on every paint.
+    """
 
     failed = Signal(str)
 
@@ -90,6 +121,8 @@ class ModelView(QOpenGLWidget):
         self._scale = 1.0
         self.yaw, self.pitch, self.zoom = DEFAULT_YAW, DEFAULT_PITCH, 1.0
         self._drag_from: Optional[QPoint] = None
+        self._spin = True  # the turntable gate; the timer itself only runs while the tab is visible
+        self._shading = "lit"
         self._timer = QTimer(self)
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
@@ -101,6 +134,34 @@ class ModelView(QOpenGLWidget):
 
     def _reset_view(self) -> None:
         self.yaw, self.pitch, self.zoom = DEFAULT_YAW, DEFAULT_PITCH, 1.0
+
+    # -- public viewport controls -------------------------------------------------
+    def reset_camera(self) -> None:
+        """Return to the default angle; the same action as double-clicking the viewport."""
+        self._reset_view()
+        self.update()
+
+    def set_shading(self, mode: str) -> None:
+        """Switch the lighting look; an unknown name falls back to the default lit render."""
+        self._shading = mode if mode in SHADING_INDEX else "lit"
+        self.update()
+
+    def shading(self) -> str:
+        return self._shading
+
+    def set_spinning(self, on: bool) -> None:
+        """Pause or resume the turntable; the timer only ticks while the widget is visible."""
+        self._spin = bool(on)
+        self._sync_timer()
+
+    def is_spinning(self) -> bool:
+        return self._spin
+
+    def _sync_timer(self) -> None:
+        if self._spin and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
 
     # -- GL -------------------------------------------------------------------
     def initializeGL(self) -> None:  # noqa: N802 (Qt API)
@@ -184,9 +245,12 @@ class ModelView(QOpenGLWidget):
         mv.rotate(self.yaw, 0.0, 1.0, 0.0)
         mv.scale(self._scale)
         mv.translate(-self._center[0], -self._center[1], -self._center[2])
+        mode = SHADING_INDEX.get(self._shading, 0)
         self._program.bind()
         self._program.setUniformValue("mv", mv)
         self._program.setUniformValue("mvp", proj * mv)
+        self._program.setUniformValue("u_mode", mode)
+        gl.glPolygonMode(GL_LINE if mode == SHADING_INDEX["wireframe"] else GL_FILL, GL_FRONT_AND_BACK)
         for g in self._gpu:
             g.vao.bind()
             if g.ibo is not None and self._draw_elements is not None:
@@ -198,16 +262,16 @@ class ModelView(QOpenGLWidget):
 
     # -- interaction ----------------------------------------------------------
     def _tick(self) -> None:
-        if self._drag_from is None:
+        if self._drag_from is None and self._spin:
             self.yaw = (self.yaw + SPIN_DEG_PER_TICK) % 360.0
             self.update()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
-        self._timer.start()
+        self._sync_timer()
 
     def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        self._timer.stop()
+        self._timer.stop()  # the tab went away: the turntable must not keep ticking unseen
         super().hideEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -230,8 +294,7 @@ class ModelView(QOpenGLWidget):
             self.setCursor(Qt.OpenHandCursor)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        self._reset_view()
-        self.update()
+        self.reset_camera()
 
     def wheelEvent(self, event) -> None:  # noqa: N802 (Qt API)
         self.zoom = max(0.4, min(4.0, self.zoom * 1.0015 ** event.angleDelta().y()))

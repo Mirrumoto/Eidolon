@@ -33,10 +33,13 @@ CLASS_PHASE = {
     "CLIPTextEncode": "prompt", "ControlNetApplyAdvanced": "prompt", "ZImageFunControlnet": "prompt",
     "VAEDecode": "decode2d",
     "LoadBackgroundRemovalModel": "cutout", "RemoveBackground": "cutout", "EmptyImage": "cutout", "ImageCompositeMasked": "cutout",
-    "AutoSplitThreeViewsByMask": "split",
+    # The bundled workflows' SaveImage nodes (28-31) save the cut-out sheet and the split views right
+    # after the 2D pass, long before the 3D decode/mesh; counting them in "save" made Stage 12 light up
+    # early. Only SaveGLB (the last node of every bundled workflow) belongs to "save".
+    "AutoSplitThreeViewsByMask": "split", "SaveImage": "split",
     "ImageOnlyCheckpointLoader": "load3d", "EmptyLatentHunyuan3Dv2": "load3d",
     "CLIPVisionEncode": "analyze", "Hunyuan3Dv2ConditioningMultiView": "analyze",
-    "VAEDecodeHunyuan3D": "decode3d", "VoxelToMesh": "mesh", "SaveGLB": "save", "SaveImage": "save",
+    "VAEDecodeHunyuan3D": "decode3d", "VoxelToMesh": "mesh", "SaveGLB": "save",
 }
 IDLE_NOTE_AFTER_S = 20
 
