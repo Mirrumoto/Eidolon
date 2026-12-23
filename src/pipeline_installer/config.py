@@ -44,7 +44,9 @@ class InstallConfig:
     llm: Optional[LlmConfig] = None
     comfy_port: int = 8188
     reserve_vram_gb: float = 2.0
+    blender_path: Optional[str] = None  # explicit blender.exe for the head/body merge; auto-detected when unset
     manifest_snapshot: dict[str, Any] = field(default_factory=dict)
+    proportions: dict[str, Any] = field(default_factory=dict)  # last-used Proportions & Skeleton settings from the app
     marker: str = MARKER
 
     # -- paths ------------------------------------------------------------

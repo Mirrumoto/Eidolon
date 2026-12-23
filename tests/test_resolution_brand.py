@@ -45,6 +45,37 @@ def test_standard_is_never_switched_off(manifest):
     assert opts["standard"].enabled and opts["standard"].warn
 
 
+@pytest.mark.parametrize("variant", ["standard", "uncensored"])
+def test_zimage_large_sheet_is_selectable_on_a_20gb_card(manifest, variant):
+    """The estimate for the uncensored weights is 0.06 GB over a 20 GB card; that must not switch the size off."""
+    large = vram.resolution_options(manifest, "zimage", variant, 19.94)["large"]
+    assert large.enabled
+    assert vram.best_resolution(vram.resolution_options(manifest, "zimage", variant, 19.94)) == "large"
+
+
+def test_spill_size_stays_a_warning_and_is_not_the_installer_budget(manifest):
+    from pipeline_installer.hardware import GpuInfo, HardwareReport
+    from pipeline_installer.plan import Selection
+
+    large = vram.resolution_options(manifest, "zimage", "uncensored", 19.94)["large"]
+    assert large.warn and large.spill and "streams" in large.note
+    fits = vram.resolution_options(manifest, "zimage", "uncensored", 24.0)["large"]
+    assert fits.enabled and not fits.spill
+    # The headroom is bounded: a card far below the large-size estimate still cannot take it.
+    assert not vram.resolution_options(manifest, "zimage", "uncensored", 12.0)["large"].enabled
+    # Other models keep their strict rule (no headroom in the manifest).
+    assert not vram.resolution_options(manifest, "chroma", "uncanny", 15.9)["large"].enabled
+
+
+def test_wireframe_generator_rejects_a_figure_that_would_leave_the_canvas():
+    from pipeline_installer.runtime.skeleton import load_generator
+
+    gen = load_generator()
+    gen.PoseConfig(height_scale=1.05).validate()  # the documented maximum still fits with the default margin
+    with pytest.raises(gen.ConfigError, match="off the top"):
+        gen.PoseConfig(height_scale=1.05, ground_margin=60).validate()
+
+
 def test_sdxl_large_note_explains_why(manifest):
     assert "megapixel" in vram.resolution_options(manifest, "sdxl", "standard", 48.0)["large"].note
 

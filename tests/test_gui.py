@@ -327,6 +327,393 @@ def test_generate_sends_the_chosen_size(app, tmp_path, no_services, monkeypatch)
     win.close()
 
 
+def _drag_joint(win, view, name, nx, ny):
+    """Press a handle in the editor and drag it to panel-local (nx, ny), like the mouse would."""
+    ed = win.skeleton_view
+    ed.resize(630, 420)
+    px, py = win.skeleton.view_points(view)[name]
+    assert ed.press_at(ed.to_widget(view, px, py)), f"no handle for {name} in {view}"
+    ed.drag_to(ed.to_widget(view, nx, ny))
+    ed.release()
+
+
+def test_proportion_controls_start_at_the_requested_defaults(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    assert (win.height_slider.minimum(), win.height_slider.maximum()) == (75, 105)
+    assert win.height_spin.value() == 1.0 and win.height_slider.value() == 100
+    assert (win.head_slider.minimum() / 2, win.head_slider.maximum() / 2) == (4.0, 9.0)
+    assert win.head_slider.value() / 2 == 7.5 and win.head_preset_buttons[7.5].isChecked()
+    assert win.wire_combo.currentData() == "large" and win.wire_combo.itemText(0).startswith("1536x1024")
+    assert (win.mult_slider.minimum(), win.mult_slider.maximum(), win.mult_slider.value()) == (85, 130, 115)
+    assert [win.backend_combo.itemText(i) for i in range(2)] == ["Auto (Blender if found)", "Pure Python"]
+    assert not win.merge_check.isChecked() and not win.mult_slider.isEnabled()
+    assert win.skeleton.preset == "a_pose" and win.pose_preset_buttons["a_pose"].isChecked()
+    assert win.symmetry_check.isChecked() and win.skeleton_view.symmetry
+    assert win.tab_buttons["skeleton"].isChecked() and win.preview_stack.currentWidget() is win.skeleton_view.parentWidget()
+    assert (win.skeleton.params.height_scale, win.skeleton.params.head_count) == (1.0, 7.5)
+    win.close()
+
+
+def test_dragging_a_handle_updates_every_view_and_mirrors_with_symmetry(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    sk = win.skeleton
+    _drag_joint(win, "front", "l_wrist", 0.80, 0.45)
+    assert sk.view_points("front")["l_wrist"] == pytest.approx((0.80, 0.45))
+    assert sk.view_points("front")["r_wrist"] == pytest.approx((0.20, 0.45))  # mirrored around the centerline
+    assert sk.view_points("back")["l_wrist"] == pytest.approx((0.20, 0.45))  # the back view mirrors the front
+    assert sk.view_points("side")["l_wrist"][1] == pytest.approx(0.45)  # height is shared with the side view
+
+    z_before = sk.points["l_wrist"][2]
+    _drag_joint(win, "back", "r_ankle", 0.30, 0.90)
+    assert sk.points["r_ankle"][0] == pytest.approx(0.70) and sk.points["l_ankle"][0] == pytest.approx(0.30)
+    assert sk.view_points("front")["r_ankle"][1] == pytest.approx(0.90)
+    assert sk.points["l_wrist"][2] == z_before
+    win.close()
+
+
+def test_side_view_drag_changes_depth_but_not_the_front_or_back_silhouette(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    front = dict(win.skeleton.view_points("front"))
+    back = dict(win.skeleton.view_points("back"))
+    _drag_joint(win, "side", "l_knee", 0.40, win.skeleton.points["l_knee"][1])
+    assert win.skeleton.view_points("side")["l_knee"][0] == pytest.approx(0.40)
+    assert win.skeleton.points["r_knee"][2] == pytest.approx(0.40)
+    def flat(points):
+        return [v for name in sorted(points) for v in points[name]]
+
+    assert flat(win.skeleton.view_points("front")) == pytest.approx(flat(front))
+    assert flat(win.skeleton.view_points("back")) == pytest.approx(flat(back))
+    win.close()
+
+
+def test_symmetry_toggle_lets_the_sides_move_independently(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    win.symmetry_check.setChecked(False)
+    assert not win.skeleton_view.symmetry
+    right = list(win.skeleton.points["r_wrist"])
+    _drag_joint(win, "front", "l_wrist", 0.80, 0.45)
+    assert win.skeleton.points["r_wrist"] == right
+    win.close()
+
+
+def test_hovering_a_handle_names_the_joint_in_the_status_bar(app, tmp_path, no_services):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    win.show()  # QTest only delivers mouse events to visible widgets
+    app.processEvents()
+    ed = win.skeleton_view
+    px, py = win.skeleton.view_points("front")["l_shoulder"]
+    pos = ed.to_widget("front", px, py).toPoint()
+    QTest.mouseMove(ed, pos)
+    assert win.statusBar().currentMessage() == "L_Shoulder  \u00b7  Front view" and ed.toolTip() == win.statusBar().currentMessage()
+    QTest.mouseMove(ed, ed.to_widget("front", 0.02, 0.03).toPoint())
+    assert win.statusBar().currentMessage() == ""
+
+    QTest.mousePress(ed, Qt.LeftButton, pos=pos)  # a real press / move / release drag
+    QTest.mouseMove(ed, ed.to_widget("front", px, py - 0.05).toPoint())
+    QTest.mouseRelease(ed, Qt.LeftButton, pos=ed.to_widget("front", px, py - 0.05).toPoint())
+    assert win.skeleton.points["l_shoulder"][1] == pytest.approx(py - 0.05, abs=0.004)
+    win.close()
+
+
+def test_editor_paints_the_openpose_colours(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    ed = win.skeleton_view
+    ed.resize(630, 420)
+    image = ed.grab().toImage()
+    colours = {image.pixelColor(x, y).getRgb()[:3] for x in range(0, image.width(), 2) for y in range(0, image.height(), 2)}
+    assert (255, 0, 0) in colours or any(c[0] > 240 and c[1] < 20 and c[2] < 20 for c in colours)
+    win.close()
+
+
+def test_pose_presets_and_reset_to_proportional(app, tmp_path, no_services):
+    from pipeline_installer.runtime.skeleton import Skeleton
+
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    win.pose_preset_buttons["t_pose"].click()
+    p = win.skeleton.points
+    assert win.skeleton.preset == "t_pose" and win.pose_preset_buttons["t_pose"].isChecked() and not win.pose_preset_buttons["a_pose"].isChecked()
+    assert p["l_wrist"][1] == p["l_elbow"][1] == p["l_shoulder"][1]  # arms straight out
+    _drag_joint(win, "front", "l_wrist", 0.9, 0.5)
+    win.reset_pose_btn.click()
+    assert win.skeleton.points == Skeleton.from_params(win._pose_params(), "t_pose").points
+    win.pose_preset_buttons["a_pose"].click()
+    assert win.skeleton.points == Skeleton.from_params(win._pose_params(), "a_pose").points
+    win.pose_preset_buttons["heroic"].click()
+    assert win.skeleton.points != Skeleton.from_params(win._pose_params(), "a_pose").points
+    win.close()
+
+
+def test_sliders_reshape_the_skeleton_and_keep_manual_edits(app, tmp_path, no_services):
+    from pipeline_installer.runtime.skeleton import Skeleton
+
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    _drag_joint(win, "front", "l_wrist", 0.75, 0.50)
+    edited = list(win.skeleton.points["l_wrist"])
+    base_before = Skeleton.from_params(win._pose_params()).points["l_wrist"]
+    win.head_preset_buttons[6.5].click()
+    win.height_spin.setValue(0.9)
+    assert (win.skeleton.params.head_count, win.skeleton.params.height_scale) == (6.5, 0.9)
+    base_after = Skeleton.from_params(win._pose_params()).points
+    moved = win.skeleton.points["l_wrist"]
+    for i in range(3):  # the drag stays an offset from the (moving) baseline
+        assert moved[i] - base_after["l_wrist"][i] == pytest.approx(edited[i] - base_before[i], abs=1e-9)
+    assert win.skeleton.points["l_ankle"] == pytest.approx(base_after["l_ankle"])  # untouched joints follow the baseline
+    win.close()
+
+
+def test_values_are_shown_live_while_a_joint_is_dragged(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    assert win.joint_readout.text() == app_window.JOINT_READOUT_HINT
+    assert "7.5 heads tall" in win.measure_readout.text() and "shoulder:hip" in win.measure_readout.text()
+
+    ed = win.skeleton_view
+    ed.resize(630, 420)
+    px, py = win.skeleton.view_points("front")["l_wrist"]
+    ed.hover_at(ed.to_widget("front", px, py))
+    assert win.joint_readout.text().startswith("L_Wrist  \u00b7  Front")  # hovering already shows the numbers
+    ed.press_at(ed.to_widget("front", px, py))
+    before = win.measure_readout.text()
+    ed.drag_to(ed.to_widget("front", 0.90, 0.40))
+    x, y, z = win.skeleton.points["l_wrist"]
+    text = win.joint_readout.text()
+    assert f"x {x:.3f}" in text and f"y {y:.3f}" in text and f"z {z:.3f}" in text
+    assert f"{0.9 * 1536 / 3:.0f}, {0.40 * 1024:.0f} px" in text  # where it lands in the exported strip
+    assert win.measure_readout.text() != before  # the proportions follow the drag
+    ed.release()
+    ed.hover_at(ed.to_widget("front", 0.02, 0.97))
+    assert win.joint_readout.text() == app_window.JOINT_READOUT_HINT
+    win.close()
+
+
+def test_kibbe_dropdown_loads_the_type_into_the_editor(app, tmp_path, no_services):
+    from pipeline_installer.runtime.skeleton import KIBBE, Skeleton, frame_params
+
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    combo = win.kibbe_combo
+    keys = [combo.itemData(i) for i in range(combo.count()) if combo.itemData(i) is not None]
+    assert keys == [""] + list(KIBBE) and len(KIBBE) == 13
+    assert combo.currentData() == "" and win.kibbe_note.isHidden()
+
+    for key, kibbe in KIBBE.items():
+        combo.setCurrentIndex(combo.findData(key))
+        sk = win.skeleton
+        assert sk.frame == key
+        # the sliders take the type's values, so everything the user sees is what the skeleton is built from
+        assert (win.height_spin.value(), win._head_count()) == (kibbe.height_scale, kibbe.head_count)
+        assert (sk.params.shoulder_width, sk.params.hip_width) == (kibbe.shoulder_width, kibbe.hip_width)
+        assert sk.points == Skeleton.from_params(sk.params, "a_pose", key).points
+        assert kibbe.family in win.kibbe_note.text() and not win.kibbe_note.isHidden()
+
+    combo.setCurrentIndex(0)
+    assert win.skeleton.frame == "" and win.skeleton.params.shoulder_width == 1.0 and win.kibbe_note.isHidden()
+    win.close()
+
+
+def test_kibbe_type_keeps_the_pose_preset_and_follows_the_sliders(app, tmp_path, no_services):
+    from pipeline_installer.runtime.skeleton import Skeleton
+
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    win.pose_preset_buttons["t_pose"].click()
+    win.kibbe_combo.setCurrentIndex(win.kibbe_combo.findData("FN"))
+    assert win.skeleton.preset == "t_pose" and win.pose_preset_buttons["t_pose"].isChecked()
+    win.height_spin.setValue(0.9)
+    assert win.skeleton.frame == "FN" and win.skeleton.params.height_scale == 0.9
+    expected = Skeleton.from_params(win.skeleton.params, "t_pose", "FN").points
+    for name, point in win.skeleton.points.items():
+        assert point == pytest.approx(expected[name], abs=1e-9), name
+    win.reset_pose_btn.click()
+    assert win.skeleton.frame == "FN"  # Reset to proportional keeps the chosen type
+    win.close()
+
+
+def test_the_assistant_replaces_a_chosen_kibbe_type(app, tmp_path, no_services):
+    from pipeline_installer.runtime.prompts import PoseParams
+
+    win = app_window.MainWindow(make_cfg(tmp_path, True, vram=24.0))
+    win.kibbe_combo.setCurrentIndex(win.kibbe_combo.findData("R"))
+    win._chat_ok(CharacterSpec("a man", "broad", "a coat", "black", "", PoseParams(height_scale=1.0, head_count=8.0, shoulder_width=1.3)))
+    assert win.skeleton.frame == "" and win.kibbe_combo.currentData() == "" and win.skeleton.params.shoulder_width == 1.3
+    win.close()
+
+
+def test_kibbe_type_survives_save_load_and_restart(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    win.kibbe_combo.setCurrentIndex(win.kibbe_combo.findData("SG"))
+    path = tmp_path / "sg.json"
+    win._save_skeleton_to(path)
+    win.kibbe_combo.setCurrentIndex(win.kibbe_combo.findData("D"))
+    win._load_skeleton_from(path)
+    assert win.skeleton.frame == "SG" and win.kibbe_combo.currentData() == "SG"
+    cfg = make_cfg(tmp_path, False, vram=24.0)
+    cfg.proportions = {"skeleton": win.skeleton.to_dict()}
+    win.close()
+    again = app_window.MainWindow(cfg)
+    assert again.skeleton.frame == "SG" and again.kibbe_combo.currentData() == "SG"
+    again.close()
+
+
+def test_save_and_load_skeleton_json(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    win.height_spin.setValue(0.85)
+    win.pose_preset_buttons["heroic"].click()
+    _drag_joint(win, "side", "nose", 0.30, 0.10)
+    path = tmp_path / "pose.json"
+    win._save_skeleton_to(path)
+    saved = win.skeleton.to_dict()
+
+    win.pose_preset_buttons["a_pose"].click()
+    win.height_spin.setValue(1.0)
+    win._load_skeleton_from(path)
+    assert win.skeleton.to_dict() == saved and win.skeleton.preset == "heroic"
+    assert win.height_spin.value() == 0.85 and win.pose_preset_buttons["heroic"].isChecked()
+    assert win.skeleton_view.skeleton is win.skeleton
+
+    path.write_text("{not json", encoding="utf-8")
+    win._load_skeleton_from(path)  # a bad file is refused and nothing changes
+    assert win.skeleton.to_dict() == saved
+    win.close()
+
+
+def test_wireframe_resolution_follows_what_the_model_supports(app, tmp_path, no_services):
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0, model="sdxl", variant="standard"))
+    assert win.wire_combo.currentData() == "standard"
+    assert not win.wire_combo.model().item(win.wire_combo.findData("large")).isEnabled()
+    win.close()
+
+
+def test_assistant_body_parameters_move_the_controls(app, tmp_path, no_services):
+    from pipeline_installer.runtime.prompts import PoseParams
+
+    win = app_window.MainWindow(make_cfg(tmp_path, True, vram=24.0))
+    win._chat_ok(CharacterSpec("a girl", "small", "a dress", "black", "", PoseParams(height_scale=0.5, head_count=6.0, shoulder_width=0.8)))
+    assert win.height_spin.value() == 0.75 and win.head_slider.value() == 12
+    pose = win._pose_params()
+    assert (pose.height_scale, pose.head_count, pose.shoulder_width) == (0.75, 6.0, 0.8)  # other body values are kept
+    win.close()
+
+
+def test_generate_renders_the_skeleton_then_passes_everything_through_and_remembers_it(app, tmp_path, no_services, monkeypatch):
+    import sys
+
+    from PIL import Image
+
+    from pipeline_installer.runtime.orchestrator import RunResult
+
+    (tmp_path / "workflows").mkdir()
+    (tmp_path / "workflows" / "text_to_3d_api.json").write_text(assets_path("workflows", "chroma.json").read_text(encoding="utf-8"), encoding="utf-8")
+    seen = {}
+
+    def fake_run(url, workflow, pos, neg, out, seed, cancel, on_progress, resolution=None, **kw):
+        strip, meta = kw["wireframe_files"]  # already on disk when the pipeline starts
+        with Image.open(strip) as im:
+            seen["strip"] = (strip.name, im.size, im.mode)
+        seen["meta_exists"] = meta.is_file()
+        seen.update(kw, resolution=resolution)
+        return RunResult("p", {"25": 1}, [tmp_path / "body.glb"], [], merged_glb_files=[tmp_path / "merged.glb"], merge_backend="python")
+
+    monkeypatch.setattr(app_window, "run_pipeline", fake_run)
+    torch_loaded = "torch" in sys.modules
+    cfg = make_cfg(tmp_path, False, vram=24.0)
+    win = app_window.MainWindow(cfg)
+    assert wait_for(app, lambda: win.ready)
+    win.height_spin.setValue(0.9)
+    win.head_preset_buttons[8.5].click()
+    _drag_joint(win, "front", "l_wrist", 0.8, 0.45)
+    win.merge_check.setChecked(True)
+    win.mult_slider.setValue(95)
+    win.backend_combo.setCurrentIndex(1)
+    edited = win.skeleton.to_dict()
+    win._generate()  # the one and only button: no separate wireframe export step exists
+    assert not win.prop_box.isEnabled()  # locked while a run is in flight
+    assert wait_for(app, lambda: "Done" in win.result_label.text())
+    assert win.prop_box.isEnabled() and "merged.glb" in win.result_label.text() and "python" in win.result_label.text()
+    assert ("torch" in sys.modules) == torch_loaded
+
+    assert seen["strip"] == ("3view_wireframe_1536x1024.png", (1536, 1024), "RGB") and seen["meta_exists"]
+    assert seen["wireframe_files"][0].parent == tmp_path / "ComfyUI" / "input"
+    pose = seen["pose_params"]
+    assert (pose.height_scale, pose.head_count) == (0.9, 8.5)
+    assert seen["resolution"] == (1536, 1024)
+    assert seen["run_head_pass"] is True and seen["merge_head"] is True and seen["force_python_merge"] is True
+    assert seen["head_scale_multiplier"] == 0.95
+
+    saved = json.loads((tmp_path / "install.json").read_text(encoding="utf-8"))["proportions"]
+    assert saved.pop("skeleton") == edited
+    assert saved == {"height_scale": 0.9, "head_count": 8.5, "resolution": "large", "head_scale_multiplier": 0.95,
+                     "merge_head": True, "force_python_merge": True, "symmetry": True}
+    win.close()
+
+    again = app_window.MainWindow(InstallConfig.load(tmp_path))  # a fresh start brings the pose and settings back
+    assert (again.height_spin.value(), again._head_count(), again.resolution_key) == (0.9, 8.5, "large")
+    assert again.skeleton.to_dict() == edited and again.skeleton_view.skeleton is again.skeleton
+    assert again.merge_check.isChecked() and again.mult_slider.value() == 95 and again.backend_combo.currentIndex() == 1
+    assert again.mult_slider.isEnabled()
+    again.close()
+
+
+def test_a_smaller_sheet_gets_an_exact_1152x768_strip(app, tmp_path, no_services, monkeypatch):
+    from PIL import Image
+
+    from pipeline_installer.runtime.orchestrator import RunResult
+
+    (tmp_path / "workflows").mkdir()
+    (tmp_path / "workflows" / "text_to_3d_api.json").write_text(assets_path("workflows", "chroma.json").read_text(encoding="utf-8"), encoding="utf-8")
+    seen = {}
+
+    def fake_run(url, workflow, pos, neg, out, seed, cancel, on_progress, resolution=None, **kw):
+        with Image.open(kw["wireframe_files"][0]) as im:
+            seen.update(name=kw["wireframe_files"][0].name, size=im.size, resolution=resolution)
+        return RunResult("p", {"25": 1}, [tmp_path / "m.glb"], [])
+
+    monkeypatch.setattr(app_window, "run_pipeline", fake_run)
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    assert wait_for(app, lambda: win.ready)
+    win.wire_combo.setCurrentIndex(win.wire_combo.findData("standard"))
+    assert win.resolution_key == "standard" and win.canvas == (1152, 768) and win.res_buttons["standard"].isChecked()
+    win._generate()
+    assert wait_for(app, lambda: "Done" in win.result_label.text())
+    assert seen == {"name": "3view_wireframe_1152x768.png", "size": (1152, 768), "resolution": (1152, 768)}
+    win.res_buttons["large"].setChecked(True)
+    assert win.wire_combo.currentData() == "large"
+    win.close()
+
+
+def test_defaults_run_the_normal_pipeline_without_a_merge(app, tmp_path, no_services, monkeypatch):
+    from pipeline_installer.runtime.orchestrator import RunResult
+
+    (tmp_path / "workflows").mkdir()
+    (tmp_path / "workflows" / "text_to_3d_api.json").write_text(assets_path("workflows", "chroma.json").read_text(encoding="utf-8"), encoding="utf-8")
+    seen = {}
+
+    def fake_run(url, workflow, pos, neg, out, seed, cancel, on_progress, resolution=None, **kw):
+        seen.update(kw)
+        return RunResult("p", {"25": 1}, [tmp_path / "m.glb"], [])
+
+    monkeypatch.setattr(app_window, "run_pipeline", fake_run)
+    win = app_window.MainWindow(make_cfg(tmp_path, False, vram=24.0))
+    assert wait_for(app, lambda: win.ready)
+    win._generate()
+    assert wait_for(app, lambda: "Done" in win.result_label.text())
+    assert (seen["pose_params"].height_scale, seen["pose_params"].head_count) == (1.0, 7.5)
+    assert seen["merge_head"] is False and seen["run_head_pass"] is False
+    assert seen["head_scale_multiplier"] == 1.15 and seen["force_python_merge"] is False
+    win.close()
+
+
+def test_garbage_in_saved_settings_falls_back_to_defaults(app, tmp_path, no_services):
+    cfg = make_cfg(tmp_path, False, vram=24.0)
+    cfg.proportions = {"height_scale": "tall", "head_count": 99, "resolution": ["x"], "merge_head": "yes",
+                       "skeleton": {"keypoints": {"nose": {"x": "left"}}}}
+    win = app_window.MainWindow(cfg)
+    assert win.height_spin.value() == 1.0 and win._head_count() == 9.0
+    assert win.resolution_key == "large" and not win.merge_check.isChecked()
+    assert win.skeleton.preset == "a_pose" and win.skeleton.params.head_count == 9.0  # a broken pose is rebuilt from the sliders
+    win.close()
+
+
 def test_titles_use_the_new_name(app, tmp_path, no_services):
     assert app_window.APP_TITLE == "Eidolon"
     win = app_window.MainWindow(make_cfg(tmp_path, False))

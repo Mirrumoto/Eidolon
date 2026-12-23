@@ -104,11 +104,18 @@ QPushButton#seg:hover { border: 1px solid $border_hover; }
 QPushButton#seg:checked { background: $accent_tint; border: 1px solid $accent; color: $accent; }
 QPushButton#seg:disabled { color: $faint; background: $panel; }
 
-QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox {
+QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QDoubleSpinBox {
     background: $elev; border: 1px solid $border; border-radius: 8px; padding: 8px 10px;
     selection-background-color: #2D6B75; selection-color: $text;
 }
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border: 1px solid $accent; }
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus { border: 1px solid $accent; }
+QDoubleSpinBox:disabled { color: $faint; }
+QSlider::groove:horizontal { height: 4px; background: $border; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: $accent; border-radius: 2px; }
+QSlider::handle:horizontal { background: $text; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }
+QSlider::handle:horizontal:hover { background: $accent; }
+QSlider::sub-page:horizontal:disabled { background: $faint; }
+QSlider::handle:horizontal:disabled { background: $faint; }
 QLineEdit:disabled { color: $faint; }
 QTextBrowser#flat { background: transparent; border: none; padding: 0; }
 QComboBox::drop-down { border: none; width: 28px; }

@@ -24,6 +24,7 @@ class Availability:
     enabled: bool
     note: str = ""
     warn: bool = False
+    spill: bool = field(default=False, kw_only=True)  # enabled, but the estimated peak is over the card: weights stream from system memory
 
 
 @dataclass

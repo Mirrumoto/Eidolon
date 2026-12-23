@@ -1,12 +1,12 @@
 """Prompt assembly for the 3-view turnaround sheet.
 
 The long, strict parts of the prompt live here in code. The LLM (or the user) only supplies a short
-character description, so small models cannot break the layout rules.
+character description plus semantic body parameters, so small models cannot break the layout rules.
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, field, asdict
 
 DEFAULT_CANVAS = (1536, 1024)
 RESOLUTIONS = {"standard": (1152, 768), "large": (1536, 1024)}
@@ -31,8 +31,9 @@ BODY = (
 )
 
 SUFFIX = (
-    "soft even diffused studio lighting, flat shadowless illumination, pure solid white seamless background, "
-    "strictly three figures total, nothing else in frame"
+    "flat even shadowless overcast studio lighting, soft diffuse illumination with clean natural albedo colors, "
+    "no rim light and no dramatic key light, no harsh nose or cheek shadows, "
+    "pure solid white seamless background, strictly three figures total, nothing else in frame"
 )
 
 SDXL_TEMPLATE = (
@@ -40,7 +41,7 @@ SDXL_TEMPLATE = (
     "front view, left side profile, back view, evenly spaced, orthographic, plain white background, "
     "{description}, {build}, wearing {outfit}, {hair} tied up in a high bun, barefoot, neutral A-pose, "
     "arms slightly away from body, head to toe, same height, photo, natural skin texture, film grain, "
-    "soft even studio lighting, sharp focus, nothing else in frame"
+    "flat even shadowless overcast studio lighting, clean diffuse albedo colors, sharp focus, nothing else in frame"
 )
 
 BASELINE_NEGATIVE = (
@@ -52,7 +53,8 @@ BASELINE_NEGATIVE = (
     "flyaway hair, tendrils, wispy hair, hair on shoulders, hair covering face, flowing hair, 3d render, cgi, "
     "octane render, unreal engine, anime, cartoon, illustration, painting, doll, mannequin, waxy skin, smooth skin, "
     "silicone, cgi skin, beauty filter, studio retouching, poreless, plastic skin, glossy skin, airbrushed, heavy makeup, "
-    "dramatic lighting, harsh shadows, rim lighting, backlighting, colored lights, perspective, depth of field, bokeh, "
+    "dramatic lighting, harsh shadows, rim lighting, backlighting, dramatic key light, single key light, "
+    "harsh nose shadow, harsh cheek shadow, strong directional lighting, colored lights, perspective, depth of field, bokeh, "
     "blurry, cropped, cut off feet, cut off head, dynamic pose, hands on hips, crossed arms, arms touching torso, "
     "baggy clothing, skirts, capes, accessories, jewelry, props, text, labels, grid lines, borders, watermark, "
     "grey gradient background, studio floor shadow, mismatched outfits, different people"
@@ -74,16 +76,69 @@ EXAMPLE_SPEC = {
 
 
 @dataclass
+class PoseParams:
+    """Semantic body parameters for the OpenPose wireframe generator.
+
+    Field names, defaults and ranges mirror ``generate_openpose_3view.py`` (PoseConfig), so a
+    PoseParams built here can be handed to that script unchanged. Values outside a range are
+    clamped instead of rejected: an extreme LLM answer should degrade gracefully, not crash.
+    """
+
+    height_scale: float = 0.95
+    head_count: float = 7.0
+    shoulder_width: float = 1.0
+    hip_width: float = 1.0
+    stance_width: float = 1.0
+    elbow_flare: float = 0.05
+
+    RANGES = {
+        "height_scale": (0.5, 1.05),
+        "head_count": (4.0, 9.0),
+        "shoulder_width": (0.3, 2.0),
+        "hip_width": (0.3, 2.0),
+        "stance_width": (0.3, 2.5),
+        "elbow_flare": (-0.5, 1.5),
+    }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PoseParams":
+        """Coerce a flat dict (possibly from an LLM) into clamped floats. Missing keys keep defaults.
+
+        Raises ValueError/TypeError for values that are not numbers at all, so callers can turn
+        that into a loud, retryable failure instead of silently guessing.
+        """
+        out = cls()
+        if not isinstance(data, dict):
+            return out
+        for name, (lo, hi) in cls.RANGES.items():
+            value = data.get(name)
+            if value is None or value == "":
+                continue
+            number = float(value)
+            setattr(out, name, max(lo, min(hi, number)))
+        return out
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
 class CharacterSpec:
     description: str = ""
     build: str = ""
     outfit: str = ""
     hair_color: str = ""
     extra_negative: str = ""
+    pose_params: PoseParams = field(default_factory=PoseParams)
+
+    TEXT_FIELDS = ("description", "build", "outfit", "hair_color", "extra_negative")
 
     @classmethod
     def from_dict(cls, data: dict) -> "CharacterSpec":
-        return cls(**{k: str(data.get(k, "") or "") for k in asdict(cls()).keys()})
+        return cls(
+            **{k: str(data.get(k, "") or "") for k in cls.TEXT_FIELDS},
+            pose_params=PoseParams.from_dict(data.get("pose_params") or {}),
+        )
 
     def to_dict(self) -> dict:
         return asdict(self)

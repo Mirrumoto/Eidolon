@@ -90,6 +90,7 @@
       "min_total_vram_gb": 12,
       "recommended_vram_gb": 12,
       "activation_gb": 2.5,
+      "large_headroom_gb": 2.0,
       "workflow": "zimage.json",
       "prompt_style": "qwen",
       "shared_files": ["qwen3_4b_te", "ae", "zimage_controlnet"],

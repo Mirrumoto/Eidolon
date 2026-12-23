@@ -6,3 +6,6 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+
+# local ComfyUI install and generated output (not the src/pipeline_installer/runtime package)
+/runtime/
